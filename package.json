@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/runtime",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Multi-tenant Bun runtime substrate for PaaS providers — spawn isolated child Bun processes per tenant, idle-kill, metric emit. The library SB-6 surfaces between isolated-jsc + sync and the hosted product downstream.",
   "repository": {
     "type": "git",
@@ -14,7 +14,7 @@
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "type": "module",
-  "license": "BSL-1.1",
+  "license": "BUSL-1.1",
   "author": "Alex Kahn",
   "publishConfig": {
     "access": "public"

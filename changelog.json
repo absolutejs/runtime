@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "License: production use depends on good standing under any commercial agreement with the Licensor, and the license gains a termination clause with a 30-day cure period"
+				}
+			],
+			"date": "2026-12-09",
+			"version": "0.7.4"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Observations measure the tenant's whole process tree: CPU is each live process's own time plus that of children it has reaped, and memory is the summed resident set. Measuring the root pid alone reported an init shim's (docker --init) near-zero CPU and memory while the app went unmetered. The tree reader is exported as readProcessTreeStats.",
 					"symbols": [
