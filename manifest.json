@@ -1,0 +1,23 @@
+{
+  "contract": 2,
+  "identity": {
+    "name": "@absolutejs/runtime",
+    "category": "infrastructure",
+    "tagline": "Manage isolated Bun processes for hosted applications",
+    "description": "Multi-tenant Bun runtime substrate for PaaS providers — spawn isolated child Bun processes per tenant, idle-kill, metric emit. The library SB-6 surfaces between isolated-jsc + sync and the hosted product downstream.",
+    "docsUrl": "https://github.com/absolutejs/runtime"
+  },
+  "discovery": {
+    "intents": ["manage isolated Bun processes for hosted applications"],
+    "keywords": ["infrastructure", "runtime"]
+  },
+  "integration": {
+    "mode": "code-first",
+    "description": "Import @absolutejs/runtime in application code."
+  },
+  "settings": {
+    "type": "object",
+    "properties": {}
+  },
+  "wiring": []
+}
