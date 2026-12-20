@@ -6,6 +6,20 @@
 			"changes": [
 				{
 					"kind": "added",
+					"summary": "`dispose({ keepRunning: true })` stops the sweep and lets the children go without killing them, so a host that is being replaced can shut down cleanly and the next process can `adopt()` them.",
+					"symbols": [
+						"DisposeOptions",
+						"Runtime"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.7.7"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
 					"summary": "Expose a contract 2 package manifest for discovery by developers, agent catalogs and Doctor."
 				}
 			],

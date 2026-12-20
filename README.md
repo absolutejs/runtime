@@ -29,17 +29,18 @@ await runtime.dispose();
 
 ## Surface (0.1.0)
 
-| API                         | Purpose                                                                                                                                                                  |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `createRuntime(options)`    | Factory. Returns a `Runtime`.                                                                                                                                            |
-| `runtime.ensure(key)`       | Spawn-or-reuse. Single-flight on concurrent calls to the same key. Throws fast if `key` is in a back-off window. Returns `{ key, port, pid, startedAt, lastTouchedAt }`. |
-| `runtime.touch(key)`        | Bump the idle clock for an active tenant. Cheap; call before/after each request.                                                                                         |
-| `runtime.stats()`           | `{ running, total, draining, backoff }` snapshot.                                                                                                                        |
-| `runtime.kill(key)`         | Force-kill. No-op if not running.                                                                                                                                        |
-| `runtime.restart(key)`      | Kill + spawn fresh in one call. For deploys that swap to a new release.                                                                                                  |
-| `runtime.clearBackoff(key)` | Forget consecutive-failure state.                                                                                                                                        |
-| `runtime.drain()`           | Refuse new `ensure()` spawns; existing tenants keep running. For graceful shard shutdown.                                                                                |
-| `runtime.dispose()`         | Kill all + stop the sweeper. Idempotent.                                                                                                                                 |
+| API                                      | Purpose                                                                                                                                                                  |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `createRuntime(options)`                 | Factory. Returns a `Runtime`.                                                                                                                                            |
+| `runtime.ensure(key)`                    | Spawn-or-reuse. Single-flight on concurrent calls to the same key. Throws fast if `key` is in a back-off window. Returns `{ key, port, pid, startedAt, lastTouchedAt }`. |
+| `runtime.touch(key)`                     | Bump the idle clock for an active tenant. Cheap; call before/after each request.                                                                                         |
+| `runtime.stats()`                        | `{ running, total, draining, backoff }` snapshot.                                                                                                                        |
+| `runtime.kill(key)`                      | Force-kill. No-op if not running.                                                                                                                                        |
+| `runtime.restart(key)`                   | Kill + spawn fresh in one call. For deploys that swap to a new release.                                                                                                  |
+| `runtime.clearBackoff(key)`              | Forget consecutive-failure state.                                                                                                                                        |
+| `runtime.drain()`                        | Refuse new `ensure()` spawns; existing tenants keep running. For graceful shard shutdown.                                                                                |
+| `runtime.dispose()`                      | Kill all + stop the sweeper. Idempotent.                                                                                                                                 |
+| `runtime.dispose({ keepRunning: true })` | Stop the sweeper and let the children go: none is killed. For containers the next process takes back with `adopt()`.                                                     |
 
 ### Back-off on spawn failures
 

@@ -112,3 +112,71 @@ test("ensure waits for a confirmed shutdown before spawning a replacement", asyn
     await runtime.dispose();
   }
 });
+
+test("keepRunning lets the children go without ending them", async () => {
+  let kills = 0;
+  const transitions: string[] = [];
+  const exited = Promise.withResolvers<number | null>();
+  const child: RuntimeProcess = {
+    exited: exited.promise,
+    kill: async () => {
+      kills++;
+      exited.resolve(0);
+    },
+    pid: 424243,
+    resourceId: "container",
+  };
+  const create = () =>
+    createRuntime({
+      onTransition: ({ type }) => transitions.push(type),
+      readiness: async () => true,
+      source: { kind: "directory", root: "/tmp" },
+      spawn: async () => child,
+    });
+  const outgoing = create();
+  const { port } = await outgoing.ensure("project");
+  await outgoing.dispose({ keepRunning: true });
+  expect(kills).toBe(0);
+  expect(transitions).not.toContain("exit");
+  expect(outgoing.stats().running).toBe(0);
+  await expect(outgoing.ensure("project")).rejects.toThrow("disposed");
+  // Nothing is left for a later full disposal to kill.
+  await outgoing.dispose();
+  expect(kills).toBe(0);
+
+  const incoming = create();
+  await incoming.adopt("project", child, { port });
+  expect(incoming.stats().running).toBe(1);
+  await incoming.dispose();
+  expect(kills).toBe(1);
+});
+
+test("keepRunning waits for a kill already under way", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const exited = Promise.withResolvers<number | null>();
+  let killed = false;
+  const runtime = createRuntime({
+    readiness: async () => true,
+    source: { kind: "directory", root: "/tmp" },
+    spawn: async () => ({
+      exited: exited.promise,
+      kill: async () => {
+        entered.resolve();
+        await release.promise;
+        killed = true;
+        exited.resolve(0);
+      },
+      pid: 424244,
+      resourceId: "container",
+    }),
+  });
+  await runtime.ensure("project");
+  const killing = runtime.kill("project");
+  await entered.promise;
+  const disposing = runtime.dispose({ keepRunning: true });
+  release.resolve();
+  await disposing;
+  expect(killed).toBe(true);
+  await killing;
+});

@@ -446,6 +446,12 @@ export type RuntimeMetrics = RuntimeStats & {
   lastSpawnMs: number;
 };
 
+/** Options for {@link Runtime.dispose}. */
+export type DisposeOptions = {
+  /** Leave the children running and stop tracking them. Default `false`. */
+  keepRunning?: boolean;
+};
+
 export type Runtime = {
   /**
    * Resolve `key` to a running tenant. Spawns if not running, waits
@@ -499,8 +505,15 @@ export type Runtime = {
    * Useful for graceful shard shutdown before a host reboot.
    */
   drain: () => void;
-  /** Dispose every running child + stop the sweep. Idempotent. */
-  dispose: () => Promise<void>;
+  /**
+   * Stop the sweep and kill every running child. Idempotent.
+   *
+   * With `keepRunning`, the children are let go instead: none is killed, no
+   * `exit` is reported, and the runtime forgets them. For a host whose
+   * children outlive it (containers) and are taken back with `adopt()` by the
+   * process that replaces it.
+   */
+  dispose: (options?: DisposeOptions) => Promise<void>;
 };
 
 /* ─── internals ──────────────────────────────────────────────────────── */
@@ -1561,12 +1574,19 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
       emitTransition({ reason: "drain-requested", type: "drain" });
     },
 
-    async dispose() {
+    async dispose({ keepRunning = false }: DisposeOptions = {}) {
       if (disposing) return disposing;
       disposed = true;
       if (sweepTimer !== undefined) {
         clearInterval(sweepTimer);
         sweepTimer = undefined;
+      }
+      if (keepRunning) {
+        entries.clear();
+        // A kill already asked for is seen through, not abandoned halfway.
+        await Promise.allSettled(stopping.values());
+
+        return;
       }
       const snapshot = [...entries.entries()];
       const operation = Promise.allSettled(
