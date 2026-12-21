@@ -13,6 +13,7 @@ import {
   type RuntimeHealthCheckName,
   type RuntimeHealthOptions,
 } from "../src/health";
+import { recordTenantStart } from "../src/healthLog";
 
 const fixturesRoot = join(import.meta.dir, "fixtures");
 const runtimes: Runtime[] = [];
@@ -119,6 +120,20 @@ describe("runtime health", () => {
     const result = await run("runtime_starts");
     expect(result.status).toBe("fail");
     expect(result.message).toContain("can't start, and none started since");
+  });
+
+  test("starts within one millisecond are still told apart", () => {
+    const at = Date.now();
+    recordTenantStart("broken", { kind: "readiness", ok: false }, at);
+    recordTenantStart("fine", { ok: true }, at);
+    for (const key of ["a", "b", "c"])
+      recordTenantStart(key, { kind: "readiness", ok: false }, at);
+    return run("runtime_starts").then((result) => {
+      expect(result.status).toBe("fail");
+      expect(result.message).toBe(
+        "3 tenants in a row can't start, and none started since: the app doesn't answer its readiness check in time",
+      );
+    });
   });
 
   test("a spawner whose command is missing fails at once", async () => {
