@@ -1,0 +1,14 @@
+{
+  "outcome": {
+    "commit": "e8dd7eaab4e704a11b77d44a394cad3a18ce51e0",
+    "package": "@absolutejs/runtime",
+    "version": "0.9.0",
+    "workflow": "https://github.com/absolutejs/runtime/actions/runs/50889475864",
+    "localCiAndNpmSha256": "dcf0fc1fef93a7a4909153c2a03123c66f49cd2332185d56cfd97db4d902cea8",
+    "npmIntegrity": "sha512-K0qKvXVZN9CfNamzi/mYewo5zQ3zrnb4/6HR8LjxFAQbqteA5ICpganJvVsm0kJmi13LvaMy0h9ZPE8zEfhAHQ==",
+    "consumer": "https://github.com/absolutejs/doctor/blob/6cb5b99/tests/capacity-consumer.mjs",
+    "installed": "Installed Doctor, Runtime crash recovery and Router admission passed"
+  },
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA2NMKn6A0ax8cg0D5bK171gwqMjwzkavmOVqiUqN5Aq4=\n-----END PUBLIC KEY-----\n",
+  "signature": "eyMaTrD4KB8RVGZnvoVPpiDdhu7ibGHB0ULJUHowEUjqBGnQJldrMqf4rFzL+9sm4992pl5ZaS0N9433GPAaAg=="
+}
