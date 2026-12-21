@@ -1,3 +1,4 @@
+import { createMemoryRuntimeJournal } from "../src";
 /**
  * 0.2.0 metrics() contract tests. Builds on the runtime test fixtures:
  * tenant directories under tests/_tenant_root with a thin package.json
@@ -51,6 +52,7 @@ afterEach(async () => {
 describe("runtime.metrics() — 0.2.0", () => {
   test("starts with zeroed cumulative counters", () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     const m = runtime.metrics();
@@ -83,6 +85,7 @@ describe("runtime.metrics() — 0.2.0", () => {
 
   test("totalSpawns + lastSpawnMs bump after ensure()", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     await runtime.ensure("alpha");
@@ -94,6 +97,7 @@ describe("runtime.metrics() — 0.2.0", () => {
 
   test('totalExits["killed"] bumps after kill()', async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     await runtime.ensure("alpha");
@@ -105,6 +109,7 @@ describe("runtime.metrics() — 0.2.0", () => {
 
   test('totalExits["restarted"] bumps after restart()', async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     await runtime.ensure("alpha");
@@ -118,6 +123,7 @@ describe("runtime.metrics() — 0.2.0", () => {
 
   test("totalSpawns reflects multiple tenants", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     await runtime.ensure("alpha");
@@ -129,6 +135,7 @@ describe("runtime.metrics() — 0.2.0", () => {
 
   test("totalBackoffEntries bumps on spawn failure", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     // A key that doesn't exist as a tenant dir → spawn fails →
@@ -142,6 +149,7 @@ describe("runtime.metrics() — 0.2.0", () => {
 
   test("stats() and metrics() agree on the shared fields", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     await runtime.ensure("alpha");
@@ -155,6 +163,7 @@ describe("runtime.metrics() — 0.2.0", () => {
 
   test("counters survive drain() — useful for post-shutdown introspection", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     await runtime.ensure("alpha");

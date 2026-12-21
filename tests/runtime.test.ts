@@ -1,3 +1,4 @@
+import { createMemoryRuntimeJournal, RuntimeSpawnDeclinedError } from "../src";
 /**
  * v0.0.1 contract tests for `createRuntime`. We point the runtime at
  * a tests/fixtures directory whose `tenant-*` subdirectories each
@@ -78,6 +79,7 @@ describe("createRuntime", () => {
       resourceId: "container-42",
     };
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       readiness: async () => true,
       onTransition: (event) => transitions.push(event),
       source: { kind: "directory", root: fixturesRoot },
@@ -109,6 +111,7 @@ describe("createRuntime", () => {
       resourceId: "container-44",
     };
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       readiness: async ({ port }) => port === processHandle.port,
       source: { kind: "directory", root: fixturesRoot },
       spawn: async ({ env }) => {
@@ -131,6 +134,7 @@ describe("createRuntime", () => {
     });
     const transitions: RuntimeTransitionEvent[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       onTransition: (event) => transitions.push(event),
       source: { kind: "directory", root: fixturesRoot },
     });
@@ -166,6 +170,7 @@ describe("createRuntime", () => {
     let eligible = false;
     let checks = 0;
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       idleAfterMs: 50,
       shouldIdleKill: async () => {
         checks += 1;
@@ -186,6 +191,7 @@ describe("createRuntime", () => {
 
   test("ensure spawns the tenant process, returns a usable port, reaches /health", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
 
@@ -203,6 +209,7 @@ describe("createRuntime", () => {
 
   test("ensure called twice for the same key reuses the same process", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     const first = await runtime.ensure("alpha");
@@ -214,6 +221,7 @@ describe("createRuntime", () => {
 
   test("concurrent ensure for the same key shares a single-flight spawn", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     const [a, b, c] = await Promise.all([
@@ -228,6 +236,7 @@ describe("createRuntime", () => {
 
   test("different keys spawn distinct processes", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     const alpha = await runtime.ensure("alpha");
@@ -239,6 +248,7 @@ describe("createRuntime", () => {
 
   test("kill terminates the child and removes it from the map", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     const alpha = await runtime.ensure("alpha");
@@ -262,6 +272,7 @@ describe("createRuntime", () => {
   test("idle-kill terminates a process whose idle window has elapsed", async () => {
     // 100ms idle, 25ms sweep — keep the test fast.
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       idleAfterMs: 100,
       source: { kind: "directory", root: fixturesRoot },
       sweepIntervalMs: 25,
@@ -275,6 +286,7 @@ describe("createRuntime", () => {
 
   test("touch defers idle-kill", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       idleAfterMs: 200,
       source: { kind: "directory", root: fixturesRoot },
       sweepIntervalMs: 50,
@@ -292,7 +304,9 @@ describe("createRuntime", () => {
   test("LRU eviction kicks in when maxConcurrent would be exceeded", async () => {
     const transitions: RuntimeTransitionEvent[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       maxConcurrent: 2,
+      approveEviction: () => true,
       onTransition: (event) => transitions.push(event),
       source: { kind: "directory", root: fixturesRoot },
     });
@@ -319,6 +333,7 @@ describe("createRuntime", () => {
 
   test("dispose kills every running child", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     await runtime.ensure("alpha");
@@ -332,6 +347,7 @@ describe("createRuntime", () => {
   test("onLog receives lines from the child's stdout", async () => {
     const lines: RuntimeLogEvent[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       onLog: (event) => lines.push(event),
       source: { kind: "directory", root: fixturesRoot },
     });
@@ -353,6 +369,7 @@ describe("createRuntime", () => {
   test("onTransition emits spawn → ready → exit", async () => {
     const transitions: RuntimeTransitionEvent[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       onTransition: (event) => transitions.push(event),
       source: { kind: "directory", root: fixturesRoot },
     });
@@ -368,6 +385,7 @@ describe("createRuntime", () => {
 
   test("dispose makes further ensure calls throw", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     await runtime.ensure("alpha");
@@ -392,6 +410,7 @@ describe("createRuntime", () => {
     >();
     let killed = false;
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       readiness: () => new Promise<boolean>(() => {}),
       source: { kind: "directory", root: fixturesRoot },
       spawn: async () => {
@@ -416,7 +435,7 @@ describe("createRuntime", () => {
     expect(caught).toBeInstanceOf(RuntimeExitedBeforeReadyError);
     expect((caught as RuntimeExitedBeforeReadyError).exitCode).toBe(1);
     expect((caught as Error).message).toContain("alpha");
-    expect(killed).toBe(true);
+    expect(killed).toBe(false);
     expect(runtime.stats().running).toBe(0);
     runtime = null;
   });
@@ -424,6 +443,7 @@ describe("createRuntime", () => {
   test("readiness override is honored", async () => {
     const calls: Array<{ port: number; key: string }> = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       readiness: async ({ port, key }) => {
         calls.push({ key, port });
         // Default readiness behavior, but track invocations.
@@ -453,6 +473,7 @@ describe("createRuntime", () => {
   test("exit transition carries a structured `reason` (killed)", async () => {
     const transitions: RuntimeTransitionEvent[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       onTransition: (event) => transitions.push(event),
       source: { kind: "directory", root: fixturesRoot },
     });
@@ -469,6 +490,7 @@ describe("createRuntime", () => {
   test("exit transition reason is `idle-killed` when the sweeper kills", async () => {
     const transitions: RuntimeTransitionEvent[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       idleAfterMs: 50,
       onTransition: (event) => transitions.push(event),
       source: { kind: "directory", root: fixturesRoot },
@@ -485,6 +507,7 @@ describe("createRuntime", () => {
 
   test("restart kills the old child and spawns a fresh one", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     const first = await runtime.ensure("alpha");
@@ -499,11 +522,12 @@ describe("createRuntime", () => {
   test("spawn failure records back-off; ensure throws fast on next call", async () => {
     let invocations = 0;
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       backoff: { baseMs: 200, maxFailures: 5, maxMs: 2_000 },
       source: { kind: "directory", root: fixturesRoot },
       spawn: async () => {
         invocations += 1;
-        throw new Error("synthetic spawn failure");
+        throw new RuntimeSpawnDeclinedError("synthetic spawn failure");
       },
     });
     await expect(runtime.ensure("alpha")).rejects.toThrow(/synthetic/);
@@ -517,11 +541,12 @@ describe("createRuntime", () => {
   test("clearBackoff lets a failing key retry immediately", async () => {
     let invocations = 0;
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       backoff: { baseMs: 5_000, maxFailures: 5, maxMs: 60_000 },
       source: { kind: "directory", root: fixturesRoot },
       spawn: async () => {
         invocations += 1;
-        throw new Error("nope");
+        throw new RuntimeSpawnDeclinedError("nope");
       },
     });
     await expect(runtime.ensure("alpha")).rejects.toThrow();
@@ -532,10 +557,11 @@ describe("createRuntime", () => {
 
   test("ensure throws once maxFailures consecutive errors are recorded", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       backoff: { baseMs: 1, maxFailures: 3, maxMs: 5 },
       source: { kind: "directory", root: fixturesRoot },
       spawn: async () => {
-        throw new Error("always fails");
+        throw new RuntimeSpawnDeclinedError("always fails");
       },
     });
     await expect(runtime.ensure("alpha")).rejects.toThrow();
@@ -553,6 +579,7 @@ describe("createRuntime", () => {
   test("drain refuses new ensure calls; existing tenants keep running", async () => {
     const transitions: RuntimeTransitionEvent[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       onTransition: (event) => transitions.push(event),
       source: { kind: "directory", root: fixturesRoot },
     });
@@ -577,6 +604,7 @@ describe("createRuntime", () => {
       rssBytes?: number;
     }[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       observeIntervalMs: 50,
       onMetrics: (event) =>
         metrics.push(

@@ -5,9 +5,11 @@ Multi-tenant Bun runtime substrate. Wraps `Bun.spawn` so that "run this tenant's
 Built for PaaS providers and platform layers that want to host many small Bun apps under one host process. The library SB-6 surfaces between `@absolutejs/isolated-jsc` + `@absolutejs/sync` and the hosted product downstream.
 
 ```ts
-import { createRuntime } from "@absolutejs/runtime";
+import { Database } from "bun:sqlite";
+import { createRuntime, createSqliteRuntimeJournal } from "@absolutejs/runtime";
 
 const runtime = createRuntime({
+  journal: createSqliteRuntimeJournal(new Database("runtime.sqlite"), "host-1"),
   source: { kind: "directory", root: "/srv/tenants" },
   idleAfterMs: 5 * 60 * 1000,
   maxConcurrent: 100,
@@ -27,6 +29,15 @@ runtime.stats(); // { running, total }
 await runtime.dispose();
 ```
 
+## Migrating to 0.9
+
+Stop old writers first. Inventory surviving processes, adopt them before serving requests and keep the journal on persistent storage. Each supervisor owns one scope and must fence its predecessor. Use a dedicated SQLite autocommit connection with a busy timeout. For another database implement RuntimeJournal with synchronous atomic commits, enforcing both the unique tenant and capacity limit in reserve. Use createMemoryRuntimeJournal() only for explicitly ephemeral supervisors.
+
+- A slot covers startup through confirmed exit, including checkpoint operations. maxConcurrent defaults to 100. New work rejects with RuntimeCapacityError when full. Optional approveEviction(victim, incomingKey) must return true before starting an LRU stop. Activity invalidates pending approval. Adoption never evicts. Tenant keys must be single directory names.
+- Supply supervised handles with a positive pid, kill and exited. A custom spawn gets operationId to correlate durable effects. Only throw RuntimeSpawnDeclinedError when no process was created. Other custom spawn errors require review. A readiness result must be true. Bound your adapters and honor abort signals. A pending adapter or unconfirmed exit can delay shutdown.
+- On boot, outstanding() exposes prior intents. New admissions wait for review. For each intent, fence previous writers, independently identify surviving workloads and settle outstanding calls. An authorized operator must call runtime.reconcile({ key, id, reviewer, reason, confirmedSettled: true }, survivor) with a verified supervised survivor or omit survivor only after confirmed absence. The SQLite journal records reviews and rotates ownership on adoption. Never approve by elapsed time. A failed review requires re-reading durable state.
+- keepRunning transfers responsibility to the host. Journaled survivors still need reconciliation. Always handle disposal errors. An uncertain operation is never silently cleared by shutdown.
+
 ## Surface (0.1.0)
 
 | API                                      | Purpose                                                                                                                                                                  |
@@ -44,7 +55,7 @@ await runtime.dispose();
 
 ### Back-off on spawn failures
 
-A spawn that fails (spawn fn threw, or readiness timed out) records a per-key `{ attempt, retryAt, lastError }` and the next `ensure(key)` throws fast until `retryAt`. After `maxFailures` (default 10) consecutive failures, the key stays refused until `clearBackoff(key)`. Defaults: `baseMs=1000`, `maxMs=60_000`, `maxFailures=10`. Override via the `backoff` option. Without this, one broken tenant thrashes the host with rapid spawn retries.
+A confirmed spawn decline or readiness failure records a per-key `{ attempt, retryAt, lastError }` and the next `ensure(key)` throws fast until `retryAt`. After `maxFailures` (default 10) consecutive failures, the key stays refused until `clearBackoff(key)`. Defaults: `baseMs=1000`, `maxMs=60_000`, `maxFailures=10`. Override via the `backoff` option. Without this, one broken tenant thrashes the host with rapid spawn retries.
 
 ### Observation (Linux-only)
 
@@ -54,7 +65,7 @@ When `observeIntervalMs > 0` (default `30_000`), the sweeper periodically reads 
 
 **Idle-kill at the process layer**, plus the JSC-context hibernation any tenant gets for free via `@absolutejs/isolated-jsc`'s `createHibernatingIsolatePool`. Bun has no process-level snapshot/resume primitive shipped or tracked in an open issue as of 2026-05-29; when one lands we'll add an opt-in `hibernate: 'process-snapshot'` mode and keep idle-kill as the default.
 
-The trade-off the default makes explicit: first call after idle pays a full Bun cold spawn (~50–200ms). That's worth it for the free-tier multi-tenant economics; if the wake latency matters for your workload, set `idleAfterMs: 0` and rely on `maxConcurrent`'s LRU eviction instead.
+Use idleAfterMs: 0 to disable idle shutdown. Capacity still applies.
 
 ### Observability hooks
 
@@ -80,44 +91,11 @@ process survived a control-plane restart. For externally routed traffic,
 `shouldIdleKill` can perform a final activity check before eviction instead of
 requiring every request to pass through `runtime.touch()`.
 
-### Checkpoint/restore seam (0.4.0) — ⚠️ EXPERIMENTAL
+### Checkpoint and restore
 
-Bun has no `process.checkpoint()`, so the first request after an idle-kill pays a full cold spawn. The `checkpoint` option is a **seam**: the control plane can pilot [criu](https://criu.org) (or any snapshot mechanism) without forking the runtime.
+Only idle shutdown checkpoints. Return false from checkpoint to decline safely. A successful checkpoint must also signal process exit. Throwing leaves an unresolved operation. Restore receives key, operationId and signal. Return null only for a confirmed safe cold start. Return a ready RuntimeProcess on success, with its port when restoring across restarts. The runtime awaits image removal. A throw, lost port, invalid handle or timeout (default 10 seconds) requires review. A late process is stopped and its exit awaited before review.
 
-```ts
-import { createRuntime, execCheckpointDriver } from "@absolutejs/runtime";
-
-const runtime = createRuntime({
-  source: { kind: "directory", root: "/srv/tenants" },
-  checkpoint: {
-    driver: execCheckpointDriver({
-      checkpointCommand: [
-        "criu",
-        "dump",
-        "--tree",
-        "{pid}",
-        "--images-dir",
-        "{dir}",
-        "--shell-job",
-        "--tcp-established",
-      ],
-      restoreCommand: ["restore-and-print-pid.sh", "{dir}"], // must print RESTORED_PID=<n>
-      imageDir: "/var/lib/tenants/images",
-    }),
-    restoreTimeoutMs: 10_000,
-  },
-});
-```
-
-Behavior:
-
-- **Only the idle path checkpoints.** When the sweeper finds an idle tenant and a driver is configured, it calls `driver.checkpoint({ key, pid })` first. `true` means "image written AND process gone" (criu dump's default) — the exit is recorded with the new reason `checkpointed` instead of `idle-killed`. `false`/throw declines, and the normal idle-kill proceeds. Explicit `kill()`, `dispose()`, and LRU eviction never checkpoint.
-- **`ensure()` restores when it can.** If `driver.has(key)` is true, `driver.restore({ key })` runs before any cold spawn. On success the tenant is tracked as an **external pid** — no `Subprocess` handle, liveness polled on the sweep interval, kills via `process.kill(pid)`, `/proc`-based observation events unchanged — and a `{ type: 'restored', key, pid, port, durationMs }` transition fires. On `null`/throw/timeout the runtime calls `driver.drop(key)` and cold-spawns.
-- After a successful restore the image is dropped (best-effort) — resuming the same image twice would fork the tenant's state. `restart(key)` also drops any image (a restart means new code).
-- The tenant's `port` on restore is remembered from checkpoint time (a criu restore resumes the original socket). The mapping is in-memory — if the host process restarted in between, the restored tenant reports `port: 0`.
-- `stats()`/`metrics()` gain a `checkpoints` block: `{ checkpoints, restores, restoreFailures, lastRestoreMs }` cumulative counters.
-
-**Why experimental**: criu needs root (or `CAP_CHECKPOINT_RESTORE`) + a kernel with `CONFIG_CHECKPOINT_RESTORE`, and restoring processes with open TCP sockets has real sharp edges. The `@absolutejs/isolated-jsc` "small tier" (`createHibernatingIsolatePool`) remains the recommended hibernation path today. This surface exists so process-level hibernation can be piloted per-shard behind a flag — expect the driver contract to evolve.
+The experimental execCheckpointDriver requires a supervise(pid, key) adapter. Verify process identity independently before returning a handle. A command printing RESTORED_PID alone cannot establish ownership. Command failures require reconciliation.
 
 ### Egress guard (0.4.0)
 

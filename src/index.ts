@@ -1,3 +1,19 @@
+import type { RuntimeIntent, RuntimeJournal, RuntimeReview } from "./journal";
+export * from "./journal";
+export class RuntimeCapacityError extends Error {
+  constructor() {
+    super("Runtime capacity exhausted");
+    this.name = "RuntimeCapacityError";
+  }
+}
+export class RuntimeReviewRequiredError extends Error {
+  constructor(readonly intent: RuntimeIntent) {
+    super("Runtime operation requires reviewed reconciliation");
+    this.name = "RuntimeReviewRequiredError";
+  }
+}
+/** A custom spawner may throw this only if it knows no process was created. */
+export class RuntimeSpawnDeclinedError extends Error {}
 /**
  * `@absolutejs/runtime` — multi-tenant Bun runtime substrate.
  *
@@ -25,6 +41,7 @@
  * const runtime = createRuntime({
  *   source: { kind: 'directory', root: '/srv/tenants' },
  *   idleAfterMs: 5 * 60 * 1000, // 5 min
+ *   journal: createSqliteRuntimeJournal(db, "host-1"),
  *   maxConcurrent: 100,
  *   onMetrics: (event) => prometheus.observe(event),
  *   onLog: (event) => loki.write(event),
@@ -160,10 +177,7 @@ export type ExitReason =
  *    best-effort: resuming the same image twice would fork the
  *    tenant's state.
  *
- * Restored tenants are tracked as EXTERNAL pids — there is no
- * `Subprocess` handle, so liveness is polled on the sweep interval and
- * kills go through `process.kill(pid)`. `/proc`-based observation
- * events keep working unchanged.
+ * Restores must supply a supervised process handle.
  *
  * criu needs root + kernel support (CONFIG_CHECKPOINT_RESTORE); the
  * `@absolutejs/isolated-jsc` "small tier" (`createHibernatingIsolatePool`)
@@ -172,7 +186,7 @@ export type ExitReason =
 export type CheckpointDriver = {
   /**
    * Snapshot the process for `key`. Return `true` when the image was
-   * written and the process no longer exists; `false` (or throw) to
+   * written and the process no longer exists; `false` to
    * decline and let the runtime idle-kill normally.
    */
   checkpoint: (ctx: { key: string; pid: number }) => Promise<boolean>;
@@ -180,7 +194,11 @@ export type CheckpointDriver = {
    * Resume the process for `key` from its image. Return the restored
    * pid, or `null` when no image exists / restore failed.
    */
-  restore: (ctx: { key: string }) => Promise<{ pid: number } | null>;
+  restore: (ctx: {
+    key: string;
+    operationId: string;
+    signal: AbortSignal;
+  }) => Promise<RuntimeProcess | null>;
   /** Discard a stale image for `key`. */
   drop: (key: string) => Promise<void>;
   /** True when an image exists for `key`. */
@@ -191,10 +209,7 @@ export type CheckpointDriver = {
 export type RuntimeCheckpointOptions = {
   driver: CheckpointDriver;
   /**
-   * Give up on `driver.restore()` after this many ms and fall back to
-   * a normal spawn (after `drop(key)`). The driver should bound its
-   * own work too — a timed-out restore is abandoned, not cancelled.
-   * Default 10_000. Set to `0` to disable the timeout.
+   * Quarantine on expiry. Default 10 seconds.
    */
   restoreTimeoutMs?: number;
 };
@@ -302,6 +317,7 @@ export type RuntimeProcess = {
 };
 
 export type SpawnFn = (args: {
+  operationId: string;
   cwd: string;
   env: Record<string, string>;
   onLogLine: (event: RuntimeLogEvent) => void;
@@ -349,10 +365,13 @@ export type RuntimeOptions = {
    */
   shouldIdleKill?: ShouldIdleKill;
   /**
-   * Max concurrent tenant processes. When a fresh `ensure()` would
-   * push past this, the least-recently-touched process is killed
-   * first. Default 100.
+   * Starting, running, stopping and unresolved processes count. Default 100.
    */
+  journal: RuntimeJournal;
+  approveEviction?: (
+    victim: Readonly<Tenant>,
+    incoming: string,
+  ) => boolean | Promise<boolean>;
   maxConcurrent?: number;
   /**
    * Background sweep interval. Default 10_000 ms. The sweep runs only
@@ -464,6 +483,9 @@ export type DisposeOptions = {
 };
 
 export type Runtime = {
+  outstanding: () => RuntimeIntent[];
+  reconcile: (review: RuntimeReview, survivor?: RuntimeProcess) => void;
+
   /**
    * Resolve `key` to a running tenant. Spawns if not running, waits
    * for readiness, returns the live {@link Tenant} including the bound
@@ -535,12 +557,14 @@ type Entry = {
   pending: Promise<Tenant> | null;
   tenant: Tenant | null;
   child: RuntimeProcess | null;
-  /**
-   * 0.4.0: pid of a checkpoint-restored tenant. Mutually exclusive with
-   * `child` — there's no Subprocess handle, so liveness is polled on
-   * the sweep interval and kills go through `process.kill(pid)`.
-   */
-  externalPid: number | null;
+  interrupt?: () => void;
+  intent: RuntimeIntent;
+  review?: boolean;
+  restoring?: boolean;
+  exited?: boolean;
+  cancelled?: ExitReason;
+  checking?: boolean;
+  activity: number;
   /** Set by code that's about to kill the child, read by the exit handler. */
   pendingExitReason: ExitReason | null;
 };
@@ -593,20 +617,6 @@ const splitLines = (() => {
 })();
 
 const isLinux = typeof process !== "undefined" && process.platform === "linux";
-
-/**
- * Existence probe for external (checkpoint-restored) pids — signal 0
- * delivers nothing but errors if the pid is gone. Cross-platform, and
- * cheaper than reading `/proc/<pid>` every sweep tick.
- */
-const isPidAlive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
 
 type ProcEntry = { cpuTicks: number; ppid: number; rssBytes: number };
 
@@ -806,7 +816,93 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
   const checkpointDriver = options.checkpoint?.driver;
   const restoreTimeoutMs = options.checkpoint?.restoreTimeoutMs ?? 10_000;
 
+  const journal = options.journal;
+  if (
+    !journal ||
+    ![journal.list, journal.reserve, journal.finish, journal.review].every(
+      (f) => typeof f === "function",
+    )
+  )
+    throw Error("Runtime requires an intent journal");
+  for (const value of [
+    maxConcurrent,
+    sweepIntervalMs,
+    restoreTimeoutMs,
+    backoffOptions.maxFailures,
+    backoffOptions.maxMs,
+  ])
+    if (!Number.isSafeInteger(value) || value < 1 || value > 2147483647)
+      throw Error("Invalid runtime capacity or timing");
+  for (const value of [idleAfterMs, observeIntervalMs, backoffOptions.baseMs])
+    if (!Number.isSafeInteger(value) || value < 0 || value > 2147483647)
+      throw Error("Invalid runtime timing");
+  if (
+    backoffOptions.baseMs > backoffOptions.maxMs ||
+    (options.approveEviction !== undefined &&
+      typeof options.approveEviction !== "function")
+  )
+    throw Error("Invalid runtime backoff or eviction policy");
   const entries = new Map<string, Entry>();
+  const blank = (intent: RuntimeIntent): Entry => ({
+    intent,
+    key: intent.key,
+    tenant: null,
+    child: null,
+    pending: null,
+    pendingExitReason: null,
+    activity: 0,
+  });
+  const intentFor = (
+    key: string,
+    action: RuntimeIntent["action"],
+  ): RuntimeIntent => ({
+    key,
+    id: crypto.randomUUID(),
+    action,
+    startedAt: Date.now(),
+  });
+  const validateKey = (key: string) => {
+    if (
+      typeof key !== "string" ||
+      !key.trim() ||
+      key === "." ||
+      key === ".." ||
+      /[\\/\0]/.test(key)
+    )
+      throw Error("Invalid runtime key");
+  };
+  const requireHandle = (h: RuntimeProcess) => {
+    if (
+      !Number.isSafeInteger(h?.pid) ||
+      h.pid <= 0 ||
+      typeof h.kill !== "function" ||
+      typeof h.exited?.then !== "function"
+    )
+      throw Error("Expected supervised process handle");
+  };
+  const uncertain = (e: Entry) => {
+    e.review = true;
+    return new RuntimeReviewRequiredError({ ...e.intent });
+  };
+  const recovering = new Set<string>();
+  for (const intent of journal.list()) {
+    recovering.add(intent.id);
+    validateKey(intent.key);
+    if (entries.has(intent.key) || !intent.id)
+      throw Error("Invalid runtime journal");
+    entries.set(intent.key, { ...blank(intent), review: true });
+  }
+  const release = (e: Entry) => {
+    if (entries.get(e.key) !== e) return;
+    if (e.review) throw uncertain(e);
+    try {
+      if (journal.finish(e.intent) !== true) throw Error();
+    } catch {
+      throw uncertain(e);
+    }
+    entries.delete(e.key);
+  };
+
   const stopping = new Map<Entry, Promise<void>>();
   let disposing: Promise<void> | undefined;
   const backoffs = new Map<string, BackoffState>();
@@ -873,52 +969,57 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
   };
 
   const watchChild = (key: string, child: RuntimeProcess): void => {
+    const owner = entries.get(key)!;
     void child.exited
-      .then((exitCode) => {
-        const stashed = exitReasons.get(child.pid);
-        const reason: ExitReason =
-          stashed ?? (exitCode === 0 ? "exited-clean" : "crashed");
-        // A process that dies before it is ready is a failed start, judged
-        // there; this is one that was serving.
-        const serving = entries.get(key);
-        if (
-          reason === "crashed" &&
-          serving?.child === child &&
-          serving.tenant !== null
-        )
-          recordTenantCrash(key);
-        exitReasons.delete(child.pid);
-        totalExits[reason] += 1;
-        const exitSpan = openSpawnSpans.get(child.pid);
-        if (exitSpan !== undefined) {
-          openSpawnSpans.delete(child.pid);
-          exitSpan.setAttribute(ABS_ATTRS.runtimeExitReason, reason);
-          if (exitCode !== null && exitCode !== undefined) {
-            exitSpan.setAttribute("abs.runtime.exit_code", exitCode);
+      .then(
+        (exitCode) => {
+          owner.exited = true;
+          const stashed = exitReasons.get(child.pid);
+          const reason: ExitReason =
+            stashed ?? (exitCode === 0 ? "exited-clean" : "crashed");
+          // A process that dies before it is ready is a failed start, judged
+          // there; this is one that was serving.
+          const serving = entries.get(key);
+          if (
+            reason === "crashed" &&
+            serving?.child === child &&
+            serving.tenant !== null
+          )
+            recordTenantCrash(key);
+          exitReasons.delete(child.pid);
+          totalExits[reason] += 1;
+          const exitSpan = openSpawnSpans.get(child.pid);
+          if (exitSpan !== undefined) {
+            openSpawnSpans.delete(child.pid);
+            exitSpan.setAttribute(ABS_ATTRS.runtimeExitReason, reason);
+            if (exitCode !== null && exitCode !== undefined) {
+              exitSpan.setAttribute("abs.runtime.exit_code", exitCode);
+            }
+            const ok =
+              reason === "exited-clean" ||
+              reason === "idle-killed" ||
+              reason === "lru-evicted" ||
+              reason === "disposed" ||
+              reason === "restarted" ||
+              reason === "checkpointed";
+            exitSpan.setStatus({ code: ok ? 1 /* OK */ : 2 /* ERROR */ });
+            exitSpan.end();
           }
-          const ok =
-            reason === "exited-clean" ||
-            reason === "idle-killed" ||
-            reason === "lru-evicted" ||
-            reason === "disposed" ||
-            reason === "restarted" ||
-            reason === "checkpointed";
-          exitSpan.setStatus({ code: ok ? 1 /* OK */ : 2 /* ERROR */ });
-          exitSpan.end();
-        }
-        emitTransition({
-          exitCode: exitCode ?? null,
-          key,
-          pid: child.pid,
-          reason,
-          resourceId: child.resourceId,
-          type: "exit",
-        });
-        const current = entries.get(key);
-        if (current !== undefined && current.child === child) {
-          entries.delete(key);
-        }
-      })
+          emitTransition({
+            exitCode: exitCode ?? null,
+            key,
+            pid: child.pid,
+            reason,
+            resourceId: child.resourceId,
+            type: "exit",
+          });
+          if (!owner.pending && !stopping.has(owner) && !owner.review)
+            release(owner);
+        },
+        () => {
+          if (entries.get(key) === owner) uncertain(owner);
+        },
+      )
       .catch(() => {});
   };
 
@@ -955,45 +1056,31 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
       }
       return;
     }
-    // 0.4.0: restored (external-pid) tenants have no Subprocess handle,
-    // so there's no `.exited` to hook — kill via the OS and emit the
-    // exit ourselves.
-    if (entry.externalPid !== null) {
-      const pid = entry.externalPid;
-      entry.externalPid = null;
-      try {
-        process.kill(pid);
-      } catch {
-        /* already dead */
-      }
-      totalExits[reason] += 1;
-      emitTransition({
-        exitCode: null,
-        key: entry.key,
-        pid,
-        reason,
-        type: "exit",
-      });
-    }
   };
 
-  const removeEntry = async (
+  const removeEntry = (
     key: string,
     entry: Entry,
     reason: ExitReason,
   ): Promise<void> => {
-    const pending = stopping.get(entry);
-    if (pending) return pending;
-    const operation = (async () => {
-      await killChildWithReason(entry, reason);
-      if (entries.get(key) === entry) entries.delete(key);
-    })();
-    stopping.set(entry, operation);
-    try {
-      await operation;
-    } finally {
-      if (stopping.get(entry) === operation) stopping.delete(entry);
+    const existing = stopping.get(entry);
+    if (existing) return existing;
+    if (entry.review) return Promise.reject(uncertain(entry));
+    if (entry.pending) {
+      entry.cancelled = reason;
+      entry.interrupt?.();
     }
+    const operation = Promise.resolve()
+      .then(async () => {
+        if (entry.pending) await entry.pending.catch(() => {});
+        if (entries.get(key) !== entry) return;
+        if (entry.review) throw uncertain(entry);
+        if (!entry.exited) await killChildWithReason(entry, reason);
+        release(entry);
+      })
+      .finally(() => stopping.delete(entry));
+    stopping.set(entry, operation);
+    return operation;
   };
 
   const recordBackoff = (key: string, error: unknown): void => {
@@ -1016,24 +1103,24 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     let gaveUp = 0;
     for (const state of backoffs.values())
       if (state.attempt >= backoffOptions.maxFailures) gaveUp += 1;
-    return { backoff: backoffs.size, gaveUp };
+    return {
+      backoff: backoffs.size,
+      gaveUp,
+      reviews: [...entries.values()].filter((e) => e.review).length,
+    };
   });
 
-  /** Best-effort discard of a checkpoint image + its remembered port. */
-  const dropImage = (key: string): void => {
-    if (checkpointDriver === undefined) return;
-    checkpointedPorts.delete(key);
-    const failed = (error: unknown) =>
-      recordRuntimeFailure("checkpoints", "drop", error);
+  const dropImage = async (key: string) => {
+    if (!checkpointDriver) return;
     try {
-      void checkpointDriver
-        .drop(key)
-        .then(() => recordRuntimeSuccess("checkpoints", "drop"), failed);
+      await checkpointDriver.drop(key);
+      checkpointedPorts.delete(key);
+      recordRuntimeSuccess("checkpoints", "drop");
     } catch (error) {
-      failed(error);
+      recordRuntimeFailure("checkpoints", "drop", error);
+      throw error;
     }
   };
-
   const observeRunning = async (): Promise<void> => {
     if (!isLinux || observeIntervalMs <= 0 || onMetrics === undefined) return;
     const now = Date.now();
@@ -1054,63 +1141,40 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     }
   };
 
-  /**
-   * 0.4.0: idle path with a checkpoint driver. Mirrors `removeEntry`'s
-   * shape (entry leaves the map synchronously, teardown continues
-   * async). The exit reason is stashed BEFORE the driver runs — a
-   * criu-style dump reaps the process itself, so the exit handler must
-   * already see `checkpointed` when `.exited` resolves. On decline
-   * (false/throw) the stash is undone and the normal idle-kill runs.
-   */
-  const checkpointOrIdleKill = async (
-    key: string,
-    entry: Entry,
-    idleMs: number,
-  ): Promise<void> => {
-    const tenant = entry.tenant;
-    if (tenant === null || checkpointDriver === undefined) return;
-    entries.delete(key);
-    entry.pendingExitReason = "checkpointed";
-    exitReasons.set(tenant.pid, "checkpointed");
-    let taken = false;
-    try {
-      taken = await checkpointDriver.checkpoint({ key, pid: tenant.pid });
-      // A driver may decline (false); only a throw is a failure.
-      recordRuntimeSuccess("checkpoints", "save");
-    } catch (error) {
-      recordRuntimeFailure("checkpoints", "save", error);
-      taken = false;
-    }
-    if (taken) {
-      totalCheckpoints += 1;
-      checkpointedPorts.set(key, tenant.port);
-      // External-pid tenants have no exit handler — emit the exit here.
-      if (entry.externalPid !== null) {
-        const pid = entry.externalPid;
-        entry.externalPid = null;
-        totalExits.checkpointed += 1;
-        emitTransition({
-          exitCode: null,
-          key,
-          pid,
-          reason: "checkpointed",
-          type: "exit",
-        });
-      }
-      return;
-    }
-    exitReasons.delete(tenant.pid);
-    entry.pendingExitReason = null;
-    emitTransition({
-      idleMs,
-      key,
-      pid: tenant.pid,
-      reason: "idle-threshold",
-      type: "idle-kill",
-    });
-    await killChildWithReason(entry, "idle-killed");
+  const checkpointOrIdleKill = (key: string, entry: Entry, idleMs: number) => {
+    const tenant = entry.tenant!;
+    const operation = Promise.resolve()
+      .then(async () => {
+        exitReasons.set(tenant.pid, "checkpointed");
+        let taken = false;
+        try {
+          taken = await checkpointDriver!.checkpoint({ key, pid: tenant.pid });
+          recordRuntimeSuccess("checkpoints", "save");
+        } catch (error) {
+          recordRuntimeFailure("checkpoints", "save", error);
+          throw uncertain(entry);
+        }
+        if (taken) {
+          await entry.child!.exited;
+          totalCheckpoints++;
+          checkpointedPorts.set(key, tenant.port);
+        } else {
+          exitReasons.delete(tenant.pid);
+          emitTransition({
+            idleMs,
+            key,
+            pid: tenant.pid,
+            reason: "idle-threshold",
+            type: "idle-kill",
+          });
+          await killChildWithReason(entry, "idle-killed");
+        }
+        release(entry);
+      })
+      .finally(() => stopping.delete(entry));
+    stopping.set(entry, operation);
+    return operation;
   };
-
   const startSweepIfNeeded = (): void => {
     if (sweepTimer !== undefined || disposed) return;
     sweepTimer = setInterval(() => {
@@ -1118,27 +1182,12 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
       const now = Date.now();
       for (const [key, entry] of entries) {
         if (entry.tenant === null) continue;
-        // 0.4.0: restored (external-pid) tenants have no `.exited` hook,
-        // so liveness is polled here. A vanished pid classifies as
-        // `crashed` — we can't observe the real exit code.
-        if (entry.externalPid !== null && !isPidAlive(entry.externalPid)) {
-          const pid = entry.externalPid;
-          entry.externalPid = null;
-          entries.delete(key);
-          totalExits.crashed += 1;
-          recordTenantCrash(key);
-          emitTransition({
-            exitCode: null,
-            key,
-            pid,
-            reason: "crashed",
-            type: "exit",
-          });
-          continue;
-        }
+        if (entry.review || entry.checking || stopping.has(entry)) continue;
         if (idleAfterMs <= 0) continue;
         const idleMs = now - entry.tenant.lastTouchedAt;
         if (idleMs >= idleAfterMs) {
+          entry.checking = true;
+          const activity = entry.activity;
           const tenant = entry.tenant;
           void Promise.resolve()
             // A throwing hook keeps the tenant running, as before; recorded.
@@ -1150,7 +1199,11 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
             .then(async (eligible) => {
               const current = entries.get(key);
               if (
-                !eligible ||
+                eligible !== true ||
+                disposed ||
+                entry.review ||
+                entry.activity !== activity ||
+                stopping.has(entry) ||
                 current !== entry ||
                 current.tenant !== tenant ||
                 Date.now() - tenant.lastTouchedAt < idleAfterMs
@@ -1170,6 +1223,9 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
               });
               await removeEntry(key, entry, "idle-killed");
             })
+            .finally(() => {
+              entry.checking = false;
+            })
             .catch(() => {});
         }
       }
@@ -1184,45 +1240,67 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     }
   };
 
-  const evictLruIfNeeded = (): void => {
+  const claim = (key: string, action: RuntimeIntent["action"]) => {
+    validateKey(key);
+    if (recovering.size)
+      throw Error("Reconcile previous runtime intents before admission");
+    if (disposed || draining) throw Error("runtime is draining or disposed");
+    if (entries.has(key)) throw Error("Tenant already registered");
+    const intent = intentFor(key, action);
+    if (
+      entries.size >= maxConcurrent ||
+      journal.reserve(intent, maxConcurrent) !== true
+    )
+      throw new RuntimeCapacityError();
+    const entry = blank(intent);
+    entries.set(key, entry);
+    return entry;
+  };
+  const available = async (key: string) => {
+    if (recovering.size)
+      throw Error("Reconcile previous runtime intents before admission");
     if (entries.size < maxConcurrent) {
       recordRuntimeSuccess("capacity", "slots");
       return;
     }
     recordRuntimeProblem("capacity", "slots", "busy");
-    let oldestKey: string | undefined;
-    let oldestEntry: Entry | undefined;
-    for (const [key, entry] of entries) {
-      if (entry.tenant === null) continue;
-      if (
-        oldestEntry === undefined ||
-        oldestEntry.tenant === null ||
-        entry.tenant.lastTouchedAt < oldestEntry.tenant.lastTouchedAt
-      ) {
-        oldestKey = key;
-        oldestEntry = entry;
-      }
-    }
+    const approve = options.approveEviction;
+    const oldest = () =>
+      Array.from(entries.values())
+        .filter(
+          (e) =>
+            e.tenant &&
+            !e.pending &&
+            !e.review &&
+            !e.checking &&
+            !stopping.has(e),
+        )
+        .sort((a, b) => a.tenant!.lastTouchedAt - b.tenant!.lastTouchedAt)[0];
+    const victim = oldest();
+    if (!victim || !approve) throw new RuntimeCapacityError();
+    const activity = victim.activity;
     if (
-      oldestKey !== undefined &&
-      oldestEntry !== undefined &&
-      oldestEntry.tenant !== null
-    ) {
-      emitTransition({
-        key: oldestKey,
-        pid: oldestEntry.tenant.pid,
-        reason: "max-concurrent",
-        type: "lru-evict",
-      });
-      void removeEntry(oldestKey, oldestEntry, "lru-evicted").catch(() => {});
-    }
+      (await approve({ ...victim.tenant! }, key)) !== true ||
+      disposed ||
+      draining ||
+      activity !== victim.activity ||
+      oldest() !== victim ||
+      entries.size !== maxConcurrent
+    )
+      throw new RuntimeCapacityError();
+    const stop = removeEntry(victim.key, victim, "lru-evicted");
+    emitTransition({
+      key: victim.key,
+      pid: victim.tenant!.pid,
+      reason: "max-concurrent",
+      type: "lru-evict",
+    });
+    await stop;
   };
-
-  const spawnFresh = async (key: string): Promise<Tenant> => {
-    if (disposed) throw new Error("runtime has been disposed");
-    if (draining) throw new Error("runtime is draining; ensure() refused");
-    evictLruIfNeeded();
-
+  const spawnFresh = async (entry: Entry): Promise<Tenant> => {
+    const key = entry.key;
+    if (disposed || entry.cancelled || draining)
+      throw Error("Runtime start cancelled");
     const requestedPort = allocateEphemeralPort();
     const startedAt = Date.now();
     const cwd = tenantCwd(key);
@@ -1236,6 +1314,7 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     const spawnStart = Date.now();
     try {
       child = await spawn({
+        operationId: entry.intent.id,
         cwd,
         env,
         key,
@@ -1244,27 +1323,27 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     } catch (error) {
       recordRuntimeFailure("spawner", "spawn", error);
       recordTenantStart(key, { kind: runtimeFailureKind(error), ok: false });
-      entries.delete(key);
+      if (options.spawn && !(error instanceof RuntimeSpawnDeclinedError))
+        throw uncertain(entry);
       recordBackoff(key, error);
       throw error;
     }
     recordRuntimeSuccess("spawner", "spawn");
 
+    try {
+      requireHandle(child);
+    } catch {
+      throw uncertain(entry);
+    }
+    entry.child = child;
+    watchChild(key, child);
     const port = child.port ?? requestedPort;
-    if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
-      try {
-        await child.kill();
-      } catch {
-        /* best-effort cleanup for an invalid adapter response */
-      }
-      entries.delete(key);
-      const error = new Error("Runtime process returned an invalid port");
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       recordRuntimeProblem("spawner", "spawn", "port");
       recordTenantStart(key, { kind: "port", ok: false });
-      recordBackoff(key, error);
-      throw error;
+      throw Error("Runtime process returned an invalid port");
     }
-
+    if (disposed || entry.cancelled) throw Error("Runtime start cancelled");
     totalSpawns += 1;
     lastSpawnMs = Math.max(1, Date.now() - spawnStart);
 
@@ -1291,16 +1370,14 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
       type: "spawn",
     });
 
-    // Reap the entry when the process exits. The watcher also supports
-    // externally managed processes registered through adopt().
-    watchChild(key, child);
-
     /* Readiness races the process itself. A process that has already exited
      * will never answer a probe, so waiting out the rest of the window buys
      * nothing and then reports the wrong cause -- "readiness timed out" for
      * something that crashed in its first second, which sends whoever reads
      * it looking for a timeout to raise. */
-    const ready = readiness({ key, port, startedAt });
+    const ready = Promise.resolve().then(() =>
+      readiness({ key, port, startedAt }),
+    );
     ready.catch(() => undefined);
     const exitedFirst = child.exited.then(
       (exitCode) => new RuntimeExitedBeforeReadyError(key, exitCode),
@@ -1308,7 +1385,13 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     );
     try {
       const exitedBeforeReady = await Promise.race([
-        ready.then(() => null),
+        new Promise<never>((_, reject) => {
+          entry.interrupt = () => reject(Error("Runtime start cancelled"));
+        }),
+        ready.then((ok) => {
+          if (ok !== true) throw Error("Runtime readiness declined");
+          return null;
+        }),
         exitedFirst,
       ]);
       if (exitedBeforeReady !== null) {
@@ -1320,19 +1403,6 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
         kind: exited ? "exited" : "readiness",
         ok: false,
       });
-      const entry = entries.get(key);
-      if (!exited) {
-        if (entry !== undefined) entry.pendingExitReason = "readiness-timeout";
-        // The exit handler reads the reason by pid: without this a process
-        // killed for not getting ready was reported as crashed.
-        exitReasons.set(child.pid, "readiness-timeout");
-      }
-      try {
-        await child.kill();
-      } catch {
-        /* ignore */
-      }
-      entries.delete(key);
       recordBackoff(key, error);
       throw error;
     }
@@ -1345,12 +1415,9 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
       resourceId: child.resourceId,
       startedAt,
     };
-    const entry = entries.get(key);
-    if (entry !== undefined) {
-      entry.tenant = tenant;
-      entry.child = child;
-      entry.pending = null;
-    }
+    if (entry.exited || entry.review || entry.cancelled || disposed)
+      throw Error("Runtime start cancelled");
+    entry.tenant = tenant;
     backoffs.delete(key);
     recordTenantStart(key, { ok: true });
     const durationMs = Date.now() - startedAt;
@@ -1374,108 +1441,189 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     return tenant;
   };
 
-  /**
-   * 0.4.0: try to resume `key` from a checkpoint image. Returns the
-   * restored tenant, or `null` to fall back to `spawnFresh` (no image,
-   * driver returned null, threw, or timed out — the image is dropped
-   * on failure so the next `ensure()` doesn't retry a broken one).
-   */
-  const restoreFromCheckpoint = async (key: string): Promise<Tenant | null> => {
-    if (checkpointDriver === undefined) return null;
+  const restore = async (entry: Entry): Promise<Tenant | null> => {
+    if (!checkpointDriver) return null;
+    const { key } = entry;
+    let present: boolean;
     try {
-      if (!(await checkpointDriver.has(key))) return null;
+      present = await checkpointDriver.has(key);
     } catch (error) {
       recordRuntimeFailure("checkpoints", "load", error);
-      return null;
+      throw error;
     }
-    const startedAt = Date.now();
+    if (present === false) return null;
+    if (present !== true || disposed || entry.cancelled || draining)
+      throw Error("Runtime restore refused");
+    const controller = new AbortController(),
+      startedAt = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const work = Promise.resolve().then(() =>
+      checkpointDriver.restore({
+        key,
+        signal: controller.signal,
+        operationId: entry.intent.id,
+      }),
+    );
+    entry.restoring = true;
+    void work.then(
+      () => {
+        if (!controller.signal.aborted) entry.restoring = false;
+      },
+      () => {
+        if (!controller.signal.aborted) entry.restoring = false;
+      },
+    );
     try {
-      let restored: { pid: number } | null;
-      if (restoreTimeoutMs > 0) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          restored = await Promise.race([
-            checkpointDriver.restore({ key }),
-            new Promise<null>((resolve) => {
-              timer = setTimeout(() => {
-                recordRuntimeProblem("checkpoints", "load", "timeout");
-                resolve(null);
-              }, restoreTimeoutMs);
-              if (typeof timer === "object" && timer !== null) {
-                (timer as { unref?: () => void }).unref?.();
-              }
-            }),
-          ]);
-        } finally {
-          clearTimeout(timer);
-        }
-      } else {
-        restored = await checkpointDriver.restore({ key });
+      const child = await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(Error("Restore timed out"));
+            controller.abort();
+          }, restoreTimeoutMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (child === null) {
+        totalRestoreFailures++;
+        await dropImage(key);
+        return null;
       }
-      if (restored === null) {
-        throw new Error("restore returned null or timed out");
+      requireHandle(child);
+      entry.child = child;
+      watchChild(key, child);
+      const port = child.port ?? checkpointedPorts.get(key);
+      if (!port || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw Error("Missing restored port");
       }
-      const pid = restored.pid;
-      const remembered = checkpointedPorts.get(key);
-      // The port lives in memory only: after a restart it is unknown.
-      if (remembered === undefined)
-        recordRuntimeProblem("checkpoints", "load", "lost");
-      else recordRuntimeSuccess("checkpoints", "load");
-      const port = remembered ?? 0;
-      const tenant: Tenant = {
+      await dropImage(key);
+      if (entry.exited || entry.review || entry.cancelled || disposed)
+        throw Error("Interrupted restore");
+      const tenant = {
         key,
-        lastTouchedAt: Date.now(),
-        pid,
-        port,
         startedAt,
-      };
-      const entry = entries.get(key);
-      if (entry !== undefined) {
-        entry.tenant = tenant;
-        entry.child = null;
-        entry.externalPid = pid;
-        entry.pending = null;
-      }
-      totalRestores += 1;
-      lastRestoreMs = Date.now() - startedAt;
-      // The image has been consumed — resuming it twice would fork the
-      // tenant's state. Best-effort discard (also clears the port map).
-      dropImage(key);
-      backoffs.delete(key);
-      emitTransition({
-        durationMs: lastRestoreMs,
-        key,
-        pid,
+        lastTouchedAt: Date.now(),
         port,
+        pid: child.pid,
+        resourceId: child.resourceId,
+      };
+      entry.tenant = tenant;
+      totalRestores++;
+      lastRestoreMs = Date.now() - startedAt;
+      backoffs.delete(key);
+      recordRuntimeSuccess("checkpoints", "load");
+      emitTransition({
         type: "restored",
+        key,
+        pid: child.pid,
+        port,
+        durationMs: lastRestoreMs,
       });
       startSweepIfNeeded();
       return tenant;
     } catch (error) {
-      if (
-        !(
-          error instanceof Error &&
-          error.message.startsWith("restore returned null")
-        )
+      totalRestoreFailures++;
+      if (controller.signal.aborted) {
+        recordRuntimeProblem("checkpoints", "load", "timeout");
+        entry.restoring = true;
+        void work
+          .then(async (child) => {
+            if (child) {
+              requireHandle(child);
+              entry.child = child;
+              await child.kill();
+              await child.exited;
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            entry.restoring = false;
+          });
+      } else if (
+        error instanceof Error &&
+        error.message === "Missing restored port"
       )
-        recordRuntimeFailure("checkpoints", "load", error);
-      totalRestoreFailures += 1;
-      dropImage(key);
-      return null;
+        recordRuntimeProblem("checkpoints", "load", "lost");
+      else recordRuntimeFailure("checkpoints", "load", error);
+      throw uncertain(entry);
+    } finally {
+      clearTimeout(timer);
     }
   };
-
-  /** ensure()'s spawn path: restore from a checkpoint image when possible, cold-spawn otherwise. */
-  const spawnOrRestore = async (key: string): Promise<Tenant> => {
-    if (disposed) throw new Error("runtime has been disposed");
-    if (draining) throw new Error("runtime is draining; ensure() refused");
-    if (checkpointDriver !== undefined) {
-      const restored = await restoreFromCheckpoint(key);
-      if (restored !== null) return restored;
+  const starts = new Map<string, Promise<Tenant>>();
+  const start = (key: string, cold = false): Promise<Tenant> => {
+    validateKey(key);
+    const joining = starts.get(key);
+    if (joining) return joining;
+    const launch = () => {
+      const entry = claim(key, checkpointDriver && !cold ? "restore" : "start");
+      const pending = Promise.resolve().then(async () => {
+        try {
+          if (disposed || entry.cancelled || draining)
+            throw Error("Runtime start cancelled");
+          if (cold) await dropImage(key);
+          const tenant =
+            (!cold && checkpointDriver ? await restore(entry) : null) ??
+            (await spawnFresh(entry));
+          if (entry.cancelled || disposed || entry.exited || entry.review)
+            throw Error("Runtime start cancelled");
+          return tenant;
+        } catch (error) {
+          if (entry.review) throw uncertain(entry);
+          if (entry.child && !entry.exited) {
+            try {
+              await killChildWithReason(
+                entry,
+                entry.cancelled ?? "readiness-timeout",
+              );
+            } catch {
+              throw uncertain(entry);
+            }
+          }
+          release(entry);
+          throw error;
+        } finally {
+          entry.interrupt = undefined;
+          entry.pending = null;
+        }
+      });
+      entry.pending = pending;
+      return pending;
+    };
+    if (entries.size < maxConcurrent) {
+      recordRuntimeSuccess("capacity", "slots");
+      return launch();
     }
-    return spawnFresh(key);
+    const waiting = Promise.resolve()
+      .then(() => available(key))
+      .then(launch)
+      .finally(() => starts.delete(key));
+    starts.set(key, waiting);
+    return waiting;
   };
-
+  const attach = (e: Entry, child: RuntimeProcess, opts: AdoptOptions = {}) => {
+    const now = Date.now(),
+      tenant = {
+        key: e.key,
+        lastTouchedAt: opts.lastTouchedAt ?? now,
+        pid: child.pid,
+        port: opts.port ?? child.port ?? 0,
+        resourceId: child.resourceId,
+        startedAt: opts.startedAt ?? now,
+      };
+    e.child = child;
+    e.tenant = tenant;
+    watchChild(e.key, child);
+    emitTransition({
+      type: "adopt",
+      key: e.key,
+      pid: child.pid,
+      port: tenant.port,
+      resourceId: child.resourceId,
+    });
+    startSweepIfNeeded();
+    return tenant;
+  };
   const checkBackoff = (key: string): void => {
     const state = backoffs.get(key);
     if (state === undefined) return;
@@ -1498,45 +1646,50 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     }
   };
 
+  const restarting = new Map<string, Promise<Tenant>>();
   return {
-    async adopt(key, processHandle, adoptOptions = {}) {
-      if (disposed) throw new Error("runtime has been disposed");
-      if (draining) throw new Error("runtime is draining; adopt() refused");
-      if (entries.has(key)) {
-        throw new Error(`Tenant "${key}" is already registered`);
+    outstanding: () =>
+      [...entries.values()]
+        .filter((e) => e.review)
+        .map((e) => ({ ...e.intent })),
+    reconcile(review, survivor) {
+      const entry = entries.get(review.key);
+      if (
+        !entry?.review ||
+        entry.intent.id !== review.id ||
+        entry.restoring ||
+        entry.pending ||
+        stopping.has(entry) ||
+        review.confirmedSettled !== true ||
+        !review.reason?.trim() ||
+        !review.reviewer?.trim()
+      )
+        throw Error("Review a settled runtime operation");
+      if (survivor) {
+        requireHandle(survivor);
+        if (disposed || draining) throw Error("Runtime unavailable");
       }
-      evictLruIfNeeded();
-      const now = Date.now();
-      const tenant: Tenant = {
-        key,
-        lastTouchedAt: adoptOptions.lastTouchedAt ?? now,
-        pid: processHandle.pid,
-        port: adoptOptions.port ?? 0,
-        resourceId: processHandle.resourceId,
-        startedAt: adoptOptions.startedAt ?? now,
-      };
-      entries.set(key, {
-        child: processHandle,
-        externalPid: null,
-        key,
-        pending: null,
-        pendingExitReason: null,
-        tenant,
-      });
-      watchChild(key, processHandle);
-      emitTransition({
-        key,
-        pid: processHandle.pid,
-        port: tenant.port,
-        resourceId: processHandle.resourceId,
-        type: "adopt",
-      });
-      startSweepIfNeeded();
-      return tenant;
+      const replacement = survivor ? intentFor(review.key, "adopt") : undefined;
+      if (journal.review(review, replacement) !== true)
+        throw Error("Stale runtime review");
+      recovering.delete(review.id);
+      entries.delete(review.key);
+      if (replacement && survivor) {
+        const e = blank(replacement);
+        entries.set(e.key, e);
+        attach(e, survivor);
+      }
     },
-
+    async adopt(key, child, opts = {}) {
+      requireHandle(child);
+      if (entries.has(key) || starts.has(key) || restarting.has(key))
+        throw Error("Tenant already registered");
+      return attach(claim(key, "adopt"), child, opts);
+    },
     async ensure(key) {
       if (disposed) throw new Error("runtime has been disposed");
+      const changing = restarting.get(key);
+      if (changing) return changing;
       let existing = entries.get(key);
       while (existing && stopping.has(existing)) {
         await stopping.get(existing);
@@ -1544,7 +1697,10 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
         existing = entries.get(key);
       }
       if (existing !== undefined) {
+        if (existing.review) throw uncertain(existing);
+        if (existing.pending) return existing.pending;
         if (existing.tenant !== null) {
+          existing.activity++;
           existing.tenant.lastTouchedAt = Date.now();
           return existing.tenant;
         }
@@ -1555,23 +1711,13 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
       // From here we'd spawn a fresh process — drain only refuses NEW spawns.
       if (draining) throw new Error("runtime is draining; ensure() refused");
       checkBackoff(key);
-      const fresh: Entry = {
-        child: null,
-        externalPid: null,
-        key,
-        pending: null,
-        pendingExitReason: null,
-        tenant: null,
-      };
-      const promise = spawnOrRestore(key);
-      fresh.pending = promise;
-      entries.set(key, fresh);
-      return promise;
+      return start(key);
     },
 
     touch(key) {
       const entry = entries.get(key);
       if (entry === undefined || entry.tenant === null) return;
+      entry.activity++;
       entry.tenant.lastTouchedAt = Date.now();
     },
 
@@ -1618,34 +1764,27 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     },
 
     async kill(key) {
+      if (starts.has(key)) await starts.get(key)?.catch(() => {});
       const entry = entries.get(key);
       if (entry === undefined) return;
       await removeEntry(key, entry, "killed");
     },
 
     async restart(key) {
-      if (disposed) throw new Error("runtime has been disposed");
-      const entry = entries.get(key);
-      if (entry !== undefined) {
-        await removeEntry(key, entry, "restarted");
-      }
-      // 0.4.0: a restart means new code — any hibernated image is stale.
-      dropImage(key);
-      // Same single-flight contract as ensure().
-      const fresh: Entry = {
-        child: null,
-        externalPid: null,
-        key,
-        pending: null,
-        pendingExitReason: null,
-        tenant: null,
-      };
-      const promise = spawnFresh(key);
-      fresh.pending = promise;
-      entries.set(key, fresh);
-      return promise;
+      if (disposed || draining) throw Error("Runtime draining or disposed");
+      const existing = restarting.get(key);
+      if (existing) return existing;
+      const change = Promise.resolve()
+        .then(async () => {
+          if (starts.has(key)) await starts.get(key);
+          const entry = entries.get(key);
+          if (entry) await removeEntry(key, entry, "restarted");
+          return start(key, true);
+        })
+        .finally(() => restarting.delete(key));
+      restarting.set(key, change);
+      return change;
     },
-
     clearBackoff(key) {
       backoffs.delete(key);
     },
@@ -1664,14 +1803,15 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
         sweepTimer = undefined;
       }
       if (keepRunning) {
+        unreport();
+        const tasks = [...entries.values()].flatMap((e) =>
+          e.pending || e.review ? [removeEntry(e.key, e, "disposed")] : [],
+        );
+        await Promise.all([...tasks, ...stopping.values()]);
         entries.clear();
-        // A kill already asked for is seen through, not abandoned halfway.
-        await Promise.allSettled(stopping.values());
-
         return;
       }
       const snapshot = [...entries.entries()];
-      unreport();
       const operation = Promise.allSettled(
         snapshot.map(([key, entry]) => removeEntry(key, entry, "disposed")),
       ).then((results) => {
@@ -1681,7 +1821,10 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
         );
         if (failures.length)
           recordRuntimeProblem("shutdown", "dispose", "error");
-        else recordRuntimeSuccess("shutdown", "dispose");
+        else {
+          unreport();
+          recordRuntimeSuccess("shutdown", "dispose");
+        }
         if (failures.length)
           throw new AggregateError(
             failures.map((result) => result.reason),
@@ -1702,6 +1845,8 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
 
 /** Options for {@link execCheckpointDriver}. */
 export type ExecCheckpointDriverOptions = {
+  supervise: (pid: number, key: string) => Promise<RuntimeProcess>;
+
   /**
    * Argv that snapshots a process. The placeholders `{key}`, `{pid}`,
    * and `{dir}` are substituted per-argument (no shell involved). Exit
@@ -1714,8 +1859,7 @@ export type ExecCheckpointDriverOptions = {
    * Argv that restores a process from `{dir}`. Must print a line
    * `RESTORED_PID=<n>` on stdout (e.g. a wrapper around
    * `criu restore --images-dir {dir} --restore-detached --pidfile ...`
-   * that cats the pidfile). Non-zero exit or a missing line counts as
-   * a failed restore — the runtime drops the image and cold-spawns.
+   * that cats the pidfile). Non-zero exit or a missing line requires review.
    */
   restoreCommand: readonly string[];
   /** Root directory for images. Each key gets `${imageDir}/${key}`. */
@@ -1738,6 +1882,8 @@ export type ExecCheckpointDriverOptions = {
 export const execCheckpointDriver = (
   options: ExecCheckpointDriverOptions,
 ): CheckpointDriver => {
+  if (typeof options.supervise !== "function")
+    throw Error("Restore requires supervision");
   const substitute = (
     template: readonly string[],
     vars: Record<string, string>,
@@ -1792,10 +1938,13 @@ export const execCheckpointDriver = (
         new Response(proc.stdout as ReadableStream<Uint8Array>).text(),
         proc.exited,
       ]);
-      if (exitCode !== 0) return null;
+      if (exitCode !== 0) throw Error("Restore command failed");
       const match = stdout.match(/^RESTORED_PID=(\d+)$/m);
-      if (match === null || match[1] === undefined) return null;
-      return { pid: Number(match[1]) };
+      if (!match?.[1] || !Number.isSafeInteger(+match[1]) || +match[1] <= 0)
+        throw Error("Missing supervised PID");
+      const handle = await options.supervise(Number(match[1]), key);
+      if (handle.pid !== Number(match[1])) throw Error("Restored PID mismatch");
+      return handle;
     },
 
     async drop(key) {
@@ -1806,8 +1955,9 @@ export const execCheckpointDriver = (
       try {
         const names = await readdir(keyDir(key));
         return names.length > 0;
-      } catch {
-        return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw error;
       }
     },
   };

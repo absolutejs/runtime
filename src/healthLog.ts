@@ -53,7 +53,11 @@ export type RuntimeTenantRecord = {
   };
 };
 
-export type RuntimeBackoffReport = { backoff: number; gaveUp: number };
+export type RuntimeBackoffReport = {
+  reviews?: number;
+  backoff: number;
+  gaveUp: number;
+};
 
 type RuntimeHealthLog = {
   counts: Map<string, Map<number, RuntimeHealthCounts>>;
@@ -281,10 +285,11 @@ export const reportRuntimeBackoff = (report: () => RuntimeBackoffReport) => {
 };
 
 export const runtimeBackoff = (): RuntimeBackoffReport => {
-  const total = { backoff: 0, gaveUp: 0 };
+  const total = { backoff: 0, gaveUp: 0, reviews: 0 };
   for (const report of log.reporters) {
     try {
-      const { backoff, gaveUp } = report();
+      const { backoff, gaveUp, reviews } = report();
+      total.reviews += reviews ?? 0;
       total.backoff += backoff;
       total.gaveUp += gaveUp;
     } catch {

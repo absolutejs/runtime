@@ -1,3 +1,4 @@
+import { createMemoryRuntimeJournal, RuntimeSpawnDeclinedError } from "../src";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import {
@@ -41,6 +42,7 @@ const fakeProcess = (options: { ignoresKill?: boolean } = {}) => {
 
 const start = (options: Partial<RuntimeOptions> = {}) => {
   const runtime = createRuntime({
+    journal: createMemoryRuntimeJournal(),
     readiness: async () => true,
     source: { kind: "directory", root: fixturesRoot },
     spawn: async () => fakeProcess().handle,
@@ -139,7 +141,9 @@ describe("runtime health", () => {
   test("a spawner whose command is missing fails at once", async () => {
     const runtime = start({
       spawn: async () => {
-        throw Object.assign(new Error("spawn bun ENOENT"), { code: "ENOENT" });
+        throw Object.assign(new RuntimeSpawnDeclinedError("spawn bun ENOENT"), {
+          code: "ENOENT",
+        });
       },
     });
     await runtime.ensure("alpha").catch(() => undefined);
@@ -200,7 +204,7 @@ describe("runtime health", () => {
   });
 
   test("starting while every slot is taken warns", async () => {
-    const runtime = start({ maxConcurrent: 1 });
+    const runtime = start({ maxConcurrent: 1, approveEviction: () => true });
     for (const key of ["a", "b", "c", "d", "e", "f"]) await runtime.ensure(key);
     const result = await run("runtime_capacity");
     expect(result.status).toBe("warn");
@@ -224,11 +228,16 @@ describe("runtime health", () => {
       checkpoint: async () => true,
       drop: async () => {},
       has: async () => true,
-      restore: async () => ({ pid: nextPid++ }),
+      restore: async () => ({ ...fakeProcess().handle, port: undefined }),
     };
     const runtime = start({ checkpoint: { driver } });
-    const tenant = await runtime.ensure("alpha");
-    expect(tenant.port).toBe(0);
+    await expect(runtime.ensure("alpha")).rejects.toThrow();
+    runtime.reconcile({
+      ...runtime.outstanding()[0]!,
+      reviewer: "test",
+      reason: "mock stopped",
+      confirmedSettled: true,
+    });
     const result = await run("runtime_checkpoints");
     expect(result.status).toBe("warn");
     expect(result.message).toContain("port was forgotten");
@@ -244,7 +253,7 @@ describe("runtime health", () => {
       restore: async () => null,
     };
     const runtime = start({ checkpoint: { driver } });
-    await runtime.ensure("alpha");
+    await expect(runtime.ensure("alpha")).rejects.toThrow();
     const result = await run("runtime_checkpoints");
     expect(result.status).toBe("warn");
     expect(result.message).toContain("it can't be reached");

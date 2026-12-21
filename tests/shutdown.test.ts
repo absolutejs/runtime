@@ -1,3 +1,4 @@
+import { createMemoryRuntimeJournal } from "../src";
 import { expect, test } from "bun:test";
 import { createRuntime, type RuntimeProcess } from "../src";
 
@@ -15,6 +16,7 @@ const fixture = () => {
     },
   };
   const runtime = createRuntime({
+    journal: createMemoryRuntimeJournal(),
     source: { kind: "directory", root: "/tmp" },
     readiness: async () => true,
     spawn: async () => {
@@ -76,6 +78,7 @@ test("ensure waits for a confirmed shutdown before spawning a replacement", asyn
   const exits: Array<ReturnType<typeof Promise.withResolvers<number | null>>> =
     [];
   const runtime = createRuntime({
+    journal: createMemoryRuntimeJournal(),
     source: { kind: "directory", root: "/tmp" },
     readiness: async () => true,
     spawn: async () => {
@@ -128,6 +131,7 @@ test("keepRunning lets the children go without ending them", async () => {
   };
   const create = () =>
     createRuntime({
+      journal: createMemoryRuntimeJournal(),
       onTransition: ({ type }) => transitions.push(type),
       readiness: async () => true,
       source: { kind: "directory", root: "/tmp" },
@@ -157,6 +161,7 @@ test("keepRunning waits for a kill already under way", async () => {
   const exited = Promise.withResolvers<number | null>();
   let killed = false;
   const runtime = createRuntime({
+    journal: createMemoryRuntimeJournal(),
     readiness: async () => true,
     source: { kind: "directory", root: "/tmp" },
     spawn: async () => ({

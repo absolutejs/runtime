@@ -1,3 +1,4 @@
+import { createMemoryRuntimeJournal } from "../src";
 /**
  * 0.4.0 checkpoint/restore seam contract tests. Uses a FAKE driver:
  * "images" are an in-memory map, "checkpoint" reaps the real process
@@ -128,7 +129,12 @@ const makeFakeDriver = (
       });
       restoredPids.push(child.pid);
       await waitForHealth(image.port);
-      return { pid: child.pid };
+      return {
+        pid: child.pid,
+        port: image.port,
+        exited: child.exited,
+        kill: () => child.kill(),
+      };
     },
     ...overrides,
   };
@@ -156,6 +162,7 @@ describe("runtime 0.4.0 — checkpoint/restore seam (EXPERIMENTAL)", () => {
     cleanupPids = fake.restoredPids;
     const transitions: RuntimeTransitionEvent[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       checkpoint: { driver: fake.driver },
       idleAfterMs: 75,
       onTransition: (event) => transitions.push(event),
@@ -186,6 +193,7 @@ describe("runtime 0.4.0 — checkpoint/restore seam (EXPERIMENTAL)", () => {
     cleanupPids = fake.restoredPids;
     const transitions: RuntimeTransitionEvent[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       checkpoint: { driver: fake.driver },
       idleAfterMs: 75,
       onTransition: (event) => transitions.push(event),
@@ -220,12 +228,13 @@ describe("runtime 0.4.0 — checkpoint/restore seam (EXPERIMENTAL)", () => {
     expect(m.checkpoints.restoreFailures).toBe(0);
   });
 
-  test("restored (external-pid) tenant: liveness poll detects death; observation still emits", async () => {
+  test("restored (external-pid) tenant: supervised exit detects death; observation still emits", async () => {
     const fake = makeFakeDriver();
     cleanupPids = fake.restoredPids;
     const transitions: RuntimeTransitionEvent[] = [];
     const observations: Array<{ pid: number; rssBytes: number }> = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       checkpoint: { driver: fake.driver },
       idleAfterMs: 0, // no idle-kill after restore — we kill manually
       observeIntervalMs: 40,
@@ -240,6 +249,7 @@ describe("runtime 0.4.0 — checkpoint/restore seam (EXPERIMENTAL)", () => {
     });
     // Checkpoint via a one-off runtime pass: ensure → idle → checkpointed.
     const idleRuntime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       checkpoint: { driver: fake.driver },
       idleAfterMs: 50,
       source: { kind: "directory", root: fixturesRoot },
@@ -260,7 +270,7 @@ describe("runtime 0.4.0 — checkpoint/restore seam (EXPERIMENTAL)", () => {
         ),
       );
     }
-    // Kill the external process out-of-band; the sweep's liveness poll
+    // Kill the external process out-of-band; the supervised handle
     // must notice and classify it as crashed.
     process.kill(restored.pid);
     await waitFor(() => runtime!.stats().running === 0);
@@ -272,7 +282,7 @@ describe("runtime 0.4.0 — checkpoint/restore seam (EXPERIMENTAL)", () => {
     const exit = transitions.find((event) => event.type === "exit");
     if (exit && exit.type === "exit") {
       expect(exit.pid).toBe(restored.pid);
-      expect(exit.exitCode).toBeNull();
+      expect(exit.exitCode).toBeGreaterThan(0);
     }
   });
 
@@ -282,6 +292,7 @@ describe("runtime 0.4.0 — checkpoint/restore seam (EXPERIMENTAL)", () => {
     });
     cleanupPids = fake.restoredPids;
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       checkpoint: { driver: fake.driver },
       idleAfterMs: 75,
       source: { kind: "directory", root: fixturesRoot },
@@ -311,6 +322,7 @@ describe("runtime 0.4.0 — checkpoint/restore seam (EXPERIMENTAL)", () => {
     cleanupPids = fake.restoredPids;
     const transitions: RuntimeTransitionEvent[] = [];
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       checkpoint: { driver: fake.driver },
       idleAfterMs: 75,
       onTransition: (event) => transitions.push(event),
@@ -335,6 +347,7 @@ describe("runtime 0.4.0 — checkpoint/restore seam (EXPERIMENTAL)", () => {
     const fake = makeFakeDriver();
     cleanupPids = fake.restoredPids;
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       checkpoint: { driver: fake.driver },
       idleAfterMs: 60_000,
       source: { kind: "directory", root: fixturesRoot },
@@ -352,6 +365,7 @@ describe("runtime 0.4.0 — checkpoint/restore seam (EXPERIMENTAL)", () => {
     const fake = makeFakeDriver();
     cleanupPids = fake.restoredPids;
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       checkpoint: { driver: fake.driver },
       idleAfterMs: 75,
       source: { kind: "directory", root: fixturesRoot },

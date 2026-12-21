@@ -1,3 +1,4 @@
+import { createMemoryRuntimeJournal } from "../src";
 /**
  * 0.3.0 OTel integration. Spawns a real tenant fixture, captures the
  * runtime.spawn span, asserts attributes + lifecycle (open on spawn,
@@ -106,6 +107,7 @@ describe("runtime 0.3.0 — OTel via @absolutejs/telemetry", () => {
   test("ensure() opens a runtime.spawn span with ABS_ATTRS", async () => {
     const { provider, spans } = makeCapturingTracerProvider();
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
       tracerProvider: provider,
     });
@@ -125,6 +127,7 @@ describe("runtime 0.3.0 — OTel via @absolutejs/telemetry", () => {
   test("kill() ends the span with ERROR + exit_reason=killed", async () => {
     const { provider, spans } = makeCapturingTracerProvider();
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
       tracerProvider: provider,
     });
@@ -141,6 +144,7 @@ describe("runtime 0.3.0 — OTel via @absolutejs/telemetry", () => {
   test("two tenants get two distinct spans", async () => {
     const { provider, spans } = makeCapturingTracerProvider();
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
       tracerProvider: provider,
     });
@@ -154,6 +158,7 @@ describe("runtime 0.3.0 — OTel via @absolutejs/telemetry", () => {
 
   test("without tracerProvider runtime still works (noop)", async () => {
     runtime = createRuntime({
+      journal: createMemoryRuntimeJournal(),
       source: { kind: "directory", root: fixturesRoot },
     });
     const tenant = await runtime.ensure("alpha");

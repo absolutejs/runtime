@@ -387,7 +387,7 @@ export const createRuntimeHealthChecks = (
     "runtime_checkpoints",
     {
       summary:
-        "Idle tenants can't be saved or restored from a checkpoint, so they start cold, slower, and lose what they held in memory.",
+        "A checkpoint failed. Review outstanding operations before starting a replacement.",
       title: "Tenant checkpoints",
     },
     () =>
@@ -401,10 +401,17 @@ export const createRuntimeHealthChecks = (
     "runtime_capacity",
     {
       summary:
-        "Tenants start while every slot (`maxConcurrent`) is taken, so others are stopped to make room and start cold on their next request. Raise `maxConcurrent` if the host has room.",
+        "Tenants start while every slot (`maxConcurrent`) is taken, so starts require approval or are rejected. Raise `maxConcurrent` if the host has room.",
       title: "Tenant slots",
     },
     () => {
+      const { reviews } = runtimeBackoff();
+      if (reviews)
+        return verdict(
+          "fail",
+          "Outstanding runtime operations require review",
+          { reviews },
+        );
       const counts = runtimeCounts("capacity", "slots", now() - windowMs);
       const starts = counts.failed + counts.ok;
       const observed = { full: counts.failed, starts, windowMs };
@@ -412,7 +419,7 @@ export const createRuntimeHealthChecks = (
         counts.failed / starts >= capacityShare
         ? verdict(
             "warn",
-            `Every slot was taken for ${counts.failed} of ${starts} starts ${inWindow}, so other tenants were stopped`,
+            `Every slot was taken for ${counts.failed} of ${starts} starts ${inWindow}, so starts required approval or were rejected`,
             observed,
           )
         : verdict("pass", "There are slots for new tenants", observed);
