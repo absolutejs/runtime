@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Upgrade the shared tracing dependency to Telemetry 0.5 and verify the tracing integration."
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.8.1"
+		},
+		{
+			"changes": [
+				{
 					"detail": "`@absolutejs/runtime/health` exports `createRuntimeHealthChecks` for `@absolutejs/health`: eight described checks covering tenants that can't start (judged per tenant: one broken app warns, many at once or a failing spawner fails), tenants crashing while serving, tenants the runtime gave up retrying, processes that don't stop when told to (including ones that ignore their signal), checkpoint save, restore and drop failures (which were swallowed), every slot (`maxConcurrent`) being taken, the app's hooks throwing (`onMetrics`, `onLog`, `onTransition`, `shouldIdleKill`, the egress guard's `allow` and `onDeny`), and shutdowns that leave processes running. Nothing to wire; no message holds a tenant key. `@absolutejs/health` is an optional peer.",
 					"kind": "added",
 					"summary": "Health checks for tenant starts, crashes, stops, checkpoints and slots",
