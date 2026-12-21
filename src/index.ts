@@ -44,6 +44,17 @@
  * ```
  */
 
+import {
+  recordRuntimeFailure,
+  recordRuntimeProblem,
+  recordRuntimeSuccess,
+  recordTenantCrash,
+  recordTenantStart,
+  reportRuntimeBackoff,
+  runtimeFailureKind,
+  startRuntimeStop,
+  watchRuntimeHook,
+} from "./healthLog";
 import { mkdir, readdir, rm } from "node:fs/promises";
 import {
   ABS_ATTRS,
@@ -839,7 +850,7 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
   const emitMetric = (event: RuntimeMetricEvent): void => {
     if (onMetrics === undefined) return;
     try {
-      onMetrics(event);
+      watchRuntimeHook("onMetrics", () => onMetrics(event));
     } catch {
       /* observational only */
     }
@@ -847,7 +858,7 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
   const emitTransition = (event: RuntimeTransitionEvent): void => {
     if (onTransition === undefined) return;
     try {
-      onTransition(event);
+      watchRuntimeHook("onTransition", () => onTransition(event));
     } catch {
       /* observational only */
     }
@@ -855,7 +866,7 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
   const emitLog = (event: RuntimeLogEvent): void => {
     if (onLog === undefined) return;
     try {
-      onLog(event);
+      watchRuntimeHook("onLog", () => onLog(event));
     } catch {
       /* observational only */
     }
@@ -867,6 +878,15 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
         const stashed = exitReasons.get(child.pid);
         const reason: ExitReason =
           stashed ?? (exitCode === 0 ? "exited-clean" : "crashed");
+        // A process that dies before it is ready is a failed start, judged
+        // there; this is one that was serving.
+        const serving = entries.get(key);
+        if (
+          reason === "crashed" &&
+          serving?.child === child &&
+          serving.tenant !== null
+        )
+          recordTenantCrash(key);
         exitReasons.delete(child.pid);
         totalExits[reason] += 1;
         const exitSpan = openSpawnSpans.get(child.pid);
@@ -919,13 +939,19 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     if (child !== null) {
       entry.pendingExitReason = reason;
       exitReasons.set(child.pid, reason);
+      // A process that ignores its signal never exits; health sees it waiting.
+      const finished = startRuntimeStop();
       try {
         await child.kill();
         await child.exited;
+        recordRuntimeSuccess("stops", "kill");
       } catch (error) {
+        recordRuntimeFailure("stops", "kill", error);
         entry.pendingExitReason = null;
         exitReasons.delete(child.pid);
         throw error;
+      } finally {
+        finished();
       }
       return;
     }
@@ -986,14 +1012,25 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     totalBackoffEntries += 1;
   };
 
+  const unreport = reportRuntimeBackoff(() => {
+    let gaveUp = 0;
+    for (const state of backoffs.values())
+      if (state.attempt >= backoffOptions.maxFailures) gaveUp += 1;
+    return { backoff: backoffs.size, gaveUp };
+  });
+
   /** Best-effort discard of a checkpoint image + its remembered port. */
   const dropImage = (key: string): void => {
     if (checkpointDriver === undefined) return;
     checkpointedPorts.delete(key);
+    const failed = (error: unknown) =>
+      recordRuntimeFailure("checkpoints", "drop", error);
     try {
-      void checkpointDriver.drop(key).catch(() => {});
-    } catch {
-      /* best-effort */
+      void checkpointDriver
+        .drop(key)
+        .then(() => recordRuntimeSuccess("checkpoints", "drop"), failed);
+    } catch (error) {
+      failed(error);
     }
   };
 
@@ -1038,7 +1075,10 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     let taken = false;
     try {
       taken = await checkpointDriver.checkpoint({ key, pid: tenant.pid });
-    } catch {
+      // A driver may decline (false); only a throw is a failure.
+      recordRuntimeSuccess("checkpoints", "save");
+    } catch (error) {
+      recordRuntimeFailure("checkpoints", "save", error);
       taken = false;
     }
     if (taken) {
@@ -1086,6 +1126,7 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
           entry.externalPid = null;
           entries.delete(key);
           totalExits.crashed += 1;
+          recordTenantCrash(key);
           emitTransition({
             exitCode: null,
             key,
@@ -1100,7 +1141,12 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
         if (idleMs >= idleAfterMs) {
           const tenant = entry.tenant;
           void Promise.resolve()
-            .then(() => shouldIdleKill({ idleMs, key, tenant }))
+            // A throwing hook keeps the tenant running, as before; recorded.
+            .then(() =>
+              watchRuntimeHook("shouldIdleKill", () =>
+                shouldIdleKill({ idleMs, key, tenant }),
+              ),
+            )
             .then(async (eligible) => {
               const current = entries.get(key);
               if (
@@ -1139,7 +1185,11 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
   };
 
   const evictLruIfNeeded = (): void => {
-    if (entries.size < maxConcurrent) return;
+    if (entries.size < maxConcurrent) {
+      recordRuntimeSuccess("capacity", "slots");
+      return;
+    }
+    recordRuntimeProblem("capacity", "slots", "busy");
     let oldestKey: string | undefined;
     let oldestEntry: Entry | undefined;
     for (const [key, entry] of entries) {
@@ -1192,10 +1242,13 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
         onLogLine: emitLog,
       });
     } catch (error) {
+      recordRuntimeFailure("spawner", "spawn", error);
+      recordTenantStart(key, { kind: runtimeFailureKind(error), ok: false });
       entries.delete(key);
       recordBackoff(key, error);
       throw error;
     }
+    recordRuntimeSuccess("spawner", "spawn");
 
     const port = child.port ?? requestedPort;
     if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
@@ -1206,6 +1259,8 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
       }
       entries.delete(key);
       const error = new Error("Runtime process returned an invalid port");
+      recordRuntimeProblem("spawner", "spawn", "port");
+      recordTenantStart(key, { kind: "port", ok: false });
       recordBackoff(key, error);
       throw error;
     }
@@ -1260,12 +1315,17 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
         throw exitedBeforeReady;
       }
     } catch (error) {
+      const exited = error instanceof RuntimeExitedBeforeReadyError;
+      recordTenantStart(key, {
+        kind: exited ? "exited" : "readiness",
+        ok: false,
+      });
       const entry = entries.get(key);
-      if (
-        entry !== undefined &&
-        !(error instanceof RuntimeExitedBeforeReadyError)
-      ) {
-        entry.pendingExitReason = "readiness-timeout";
+      if (!exited) {
+        if (entry !== undefined) entry.pendingExitReason = "readiness-timeout";
+        // The exit handler reads the reason by pid: without this a process
+        // killed for not getting ready was reported as crashed.
+        exitReasons.set(child.pid, "readiness-timeout");
       }
       try {
         await child.kill();
@@ -1292,6 +1352,7 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
       entry.pending = null;
     }
     backoffs.delete(key);
+    recordTenantStart(key, { ok: true });
     const durationMs = Date.now() - startedAt;
     emitMetric({
       durationMs,
@@ -1323,22 +1384,31 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
     if (checkpointDriver === undefined) return null;
     try {
       if (!(await checkpointDriver.has(key))) return null;
-    } catch {
+    } catch (error) {
+      recordRuntimeFailure("checkpoints", "load", error);
       return null;
     }
     const startedAt = Date.now();
     try {
       let restored: { pid: number } | null;
       if (restoreTimeoutMs > 0) {
-        restored = await Promise.race([
-          checkpointDriver.restore({ key }),
-          new Promise<null>((resolve) => {
-            const timer = setTimeout(() => resolve(null), restoreTimeoutMs);
-            if (typeof timer === "object" && timer !== null) {
-              (timer as { unref?: () => void }).unref?.();
-            }
-          }),
-        ]);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          restored = await Promise.race([
+            checkpointDriver.restore({ key }),
+            new Promise<null>((resolve) => {
+              timer = setTimeout(() => {
+                recordRuntimeProblem("checkpoints", "load", "timeout");
+                resolve(null);
+              }, restoreTimeoutMs);
+              if (typeof timer === "object" && timer !== null) {
+                (timer as { unref?: () => void }).unref?.();
+              }
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
       } else {
         restored = await checkpointDriver.restore({ key });
       }
@@ -1346,7 +1416,12 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
         throw new Error("restore returned null or timed out");
       }
       const pid = restored.pid;
-      const port = checkpointedPorts.get(key) ?? 0;
+      const remembered = checkpointedPorts.get(key);
+      // The port lives in memory only: after a restart it is unknown.
+      if (remembered === undefined)
+        recordRuntimeProblem("checkpoints", "load", "lost");
+      else recordRuntimeSuccess("checkpoints", "load");
+      const port = remembered ?? 0;
       const tenant: Tenant = {
         key,
         lastTouchedAt: Date.now(),
@@ -1376,7 +1451,14 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
       });
       startSweepIfNeeded();
       return tenant;
-    } catch {
+    } catch (error) {
+      if (
+        !(
+          error instanceof Error &&
+          error.message.startsWith("restore returned null")
+        )
+      )
+        recordRuntimeFailure("checkpoints", "load", error);
       totalRestoreFailures += 1;
       dropImage(key);
       return null;
@@ -1589,6 +1671,7 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
         return;
       }
       const snapshot = [...entries.entries()];
+      unreport();
       const operation = Promise.allSettled(
         snapshot.map(([key, entry]) => removeEntry(key, entry, "disposed")),
       ).then((results) => {
@@ -1596,6 +1679,9 @@ export const createRuntime = (options: RuntimeOptions): Runtime => {
           (result): result is PromiseRejectedResult =>
             result.status === "rejected",
         );
+        if (failures.length)
+          recordRuntimeProblem("shutdown", "dispose", "error");
+        else recordRuntimeSuccess("shutdown", "dispose");
         if (failures.length)
           throw new AggregateError(
             failures.map((result) => result.reason),
@@ -2045,7 +2131,7 @@ export const createEgressGuard = (
     denied[reason] += 1;
     if (onDeny !== undefined) {
       try {
-        onDeny({ reason, tenant, url });
+        watchRuntimeHook("onDeny", () => onDeny({ reason, tenant, url }));
       } catch {
         /* observational only */
       }
@@ -2070,7 +2156,7 @@ export const createEgressGuard = (
           const state = stateFor(tenant);
           const at = now();
           pruneWindow(state, at);
-          if (!allow(tenant, url)) {
+          if (!watchRuntimeHook("allow", () => allow(tenant, url))) {
             denyRequest(tenant, url, "not-allowed");
           }
           if (

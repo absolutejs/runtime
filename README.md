@@ -175,6 +175,32 @@ Details:
   total reaches its cap; it does not truncate a response already in flight.
 - `tracerProvider` (same pattern as `createRuntime`) wraps each call in a `runtime.egress_fetch` span with `abs.tenant`, `abs.egress.host`, `abs.egress.allowed`, and `abs.egress.deny_reason` attributes.
 
+## Health checks
+
+`@absolutejs/runtime/health` gives `@absolutejs/health` eight described checks, so a status page knows what each one means. All are for the team.
+
+```ts
+import { createHealthChecker } from "@absolutejs/health";
+import { createRuntimeHealthChecks } from "@absolutejs/runtime/health";
+
+const checker = createHealthChecker({ checks: createRuntimeHealthChecks() });
+```
+
+There is nothing to wire: every runtime in the process records what happens to its tenants, and a runtime that starts none passes. A tenant whose own app is broken is not the runtime failing: one warns, many at once fails.
+
+| Check                 | Fails or warns when                                                                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `runtime_starts`      | Tenants can't start. One warns; `failAfter` (3) in a row with none starting between, half of 5 or more, or the spawner itself failing (a missing command fails at once) fails. |
+| `runtime_crashes`     | Tenants' apps crash while serving. Fails when 3 or more, and half of the active tenants, crashed.                                                                              |
+| `runtime_backoff`     | Warns while a tenant has hit `backoff.maxFailures` and is no longer retried (`clearBackoff(key)`).                                                                             |
+| `runtime_stops`       | A process still hasn't stopped `stuckAfterMs` (30 s) after being told to, or stopping fails.                                                                                   |
+| `runtime_checkpoints` | A checkpoint can't be saved, restored or dropped, a restore times out, or a restored tenant's port was forgotten.                                                              |
+| `runtime_capacity`    | Warns when every slot (`maxConcurrent`) was taken for at least `capacityShare` (half) of starts.                                                                               |
+| `runtime_hooks`       | Warns when `onMetrics`, `onLog`, `onTransition`, `shouldIdleKill`, or the egress guard's `allow` or `onDeny` throws.                                                           |
+| `runtime_shutdown`    | Warns when `dispose()` left processes running.                                                                                                                                 |
+
+Options: `windowMs` (15 min), `failAfter`, `warnShare`, `capacityShare`, `stuckAfterMs`, `graceMs` (failing checks pass for the first 2 min, with `observed.wouldBe`), `exclude`, `describe` and `group`. The log is per process; no message holds a tenant key. `@absolutejs/health` is an optional peer.
+
 ## Architectural role
 
 - **`@absolutejs/isolated-jsc`** — heap-isolated _JS contexts_. One library down: the unit the runtime hibernates is a child process, not a JSC context.
