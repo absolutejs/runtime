@@ -5,6 +5,25 @@
 		{
 			"changes": [
 				{
+					"detail": "`@absolutejs/runtime/health` exports `createRuntimeHealthChecks` for `@absolutejs/health`: eight described checks covering tenants that can't start (judged per tenant: one broken app warns, many at once or a failing spawner fails), tenants crashing while serving, tenants the runtime gave up retrying, processes that don't stop when told to (including ones that ignore their signal), checkpoint save, restore and drop failures (which were swallowed), every slot (`maxConcurrent`) being taken, the app's hooks throwing (`onMetrics`, `onLog`, `onTransition`, `shouldIdleKill`, the egress guard's `allow` and `onDeny`), and shutdowns that leave processes running. Nothing to wire; no message holds a tenant key. `@absolutejs/health` is an optional peer.",
+					"kind": "added",
+					"summary": "Health checks for tenant starts, crashes, stops, checkpoints and slots",
+					"symbols": [
+						"createRuntimeHealthChecks"
+					]
+				},
+				{
+					"detail": "A tenant killed because it never passed its readiness check was reported as `crashed`: the reason was set on the entry, which nothing read, instead of where the exit handler looks. Its `exit` transition and `metrics().totalExits` now say `readiness-timeout`, and `totalExits.crashed` counts only real crashes. Separately, the checkpoint restore timeout's timer is now cleared when the restore answers first.",
+					"kind": "fixed",
+					"summary": "A readiness timeout is reported as `readiness-timeout`, not `crashed`"
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.8.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "`dispose({ keepRunning: true })` stops the sweep and lets the children go without killing them, so a host that is being replaced can shut down cleanly and the next process can `adopt()` them.",
 					"symbols": [
