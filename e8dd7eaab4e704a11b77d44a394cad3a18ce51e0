@@ -1,0 +1,22 @@
+{
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA2NMKn6A0ax8cg0D5bK171gwqMjwzkavmOVqiUqN5Aq4=\n-----END PUBLIC KEY-----\n",
+  "algorithm": "Ed25519",
+  "statement": {
+    "name": "@absolutejs/runtime",
+    "version": "0.9.0",
+    "repository": "https://github.com/absolutejs/runtime.git",
+    "commit": "e8dd7eaab4e704a11b77d44a394cad3a18ce51e0",
+    "tree": "27d4ce321f8c1ff20063b9eeee1cd1beb5a63871",
+    "runtime": "bun 1.4.2",
+    "os": "linux",
+    "arch": "x64",
+    "target": "https://registry.npmjs.org/ latest public",
+    "workflow": "4713b5eff416e8c689dae1faa347bfc76d57736ac67c9bf8746b45faf9b3ea12",
+    "lock": "bb3dc53f2393251f3d903c234a32cd29ae3d51ee3ec55377e886bc7782cd13c4",
+    "proof": "f96971a63c21fb145dff46b042be8d579d95842643eca9058c30c8f4a33985fc",
+    "diagnostics": "1f4295d60c17898beed6f1c5adbb477f2a3854e1c1289986f12610f3cf8ff6fb",
+    "archiveSha256": "dcf0fc1fef93a7a4909153c2a03123c66f49cd2332185d56cfd97db4d902cea8",
+    "archiveSignature": "cj5K9I8es53iG/ZmLeukFfwIg4W95bw4M8MYy1+xCAdo+zjduGf0Ntexw69MVAlWV4Y+Q0lmTVahEHcUHWgMDg=="
+  },
+  "signature": "h/QzIY3zFfcne1aChSPQKTOkJ3eqYa5ogBO3EXKrE36QPZlIrUpFxq3Y0j1Tcl8/qLNOi1VrMlA1zPAVTM9oDA=="
+}
