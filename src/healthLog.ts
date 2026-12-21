@@ -43,7 +43,14 @@ export type RuntimeHealthCounts = { failed: number; ok: number };
 /** How a tenant's latest start went, and when its process last crashed. */
 export type RuntimeTenantRecord = {
   crashes: number[];
-  lastStart?: { at: number; kind?: RuntimeFailureKind; ok: boolean };
+  /* `order` counts starts across tenants: several can finish within one
+   * millisecond, so the clock can't say which came last. */
+  lastStart?: {
+    at: number;
+    kind?: RuntimeFailureKind;
+    ok: boolean;
+    order: number;
+  };
 };
 
 export type RuntimeBackoffReport = { backoff: number; gaveUp: number };
@@ -232,13 +239,16 @@ const tenantRecord = (key: string) => {
   return record;
 };
 
+let startCount = 0;
+
 /** A tenant was ready, or its start failed and why. */
 export const recordTenantStart = (
   key: string,
   outcome: { kind?: RuntimeFailureKind; ok: boolean },
   when = Date.now(),
 ) => {
-  tenantRecord(key).lastStart = { at: when, ...outcome };
+  startCount += 1;
+  tenantRecord(key).lastStart = { at: when, ...outcome, order: startCount };
 };
 
 /** A tenant's process exited with an error after it was ready. */

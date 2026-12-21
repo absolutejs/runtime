@@ -271,9 +271,11 @@ export const createRuntimeHealthChecks = (
         -Infinity,
         ...starts
           .filter((start) => start?.ok === true)
-          .map((start) => start?.at ?? 0),
+          .map((start) => start?.order ?? 0),
       );
-      const inRow = failing.filter((start) => (start?.at ?? 0) > lastStarted);
+      const inRow = failing.filter(
+        (start) => (start?.order ?? 0) > lastStarted,
+      );
       if (inRow.length >= failAfter)
         return verdict(
           "fail",
